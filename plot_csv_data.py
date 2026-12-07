@@ -132,7 +132,44 @@ def _phase_corrected_dVdI(dI_V, dV_V, theta_dI_deg, theta_dV_deg, R_sense):
     return np.where(bad, np.nan, dVdI)
 
 
-def _mad_clean_spectrum(y, window=20, mad_thresh=5.0):
+def _parse_dI_T_range_arg(raw):
+    """
+    Normalise CLI ``--dI-T-range`` into an internal policy.
+
+    Returns
+    -------
+    None
+        Flag omitted → use measured dI at every temperature.
+    "none"
+        Explicitly no usable dI → dV-only plotting.
+    (T_lo, T_hi) : tuple of float
+        Trusted window for measured dI; average+MAD outside.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, (list, tuple)):
+        tokens = [str(x).strip() for x in raw]
+    else:
+        tokens = [str(raw).strip()]
+    if len(tokens) == 1 and tokens[0].lower() in ("none", "nan", "null"):
+        return "none"
+    if len(tokens) == 2:
+        try:
+            lo, hi = float(tokens[0]), float(tokens[1])
+        except ValueError as exc:
+            raise ValueError(
+                "--dI-T-range expects two floats T_LO T_HI, or the token 'none'."
+            ) from exc
+        if lo > hi:
+            lo, hi = hi, lo
+        return (lo, hi)
+    raise ValueError(
+        "--dI-T-range expects two floats T_LO T_HI, or the token 'none' "
+        f"(got {tokens!r})."
+    )
+
+
+def _mad_clean_spectrum(y, window=21, mad_thresh=1.0):
     """
     Remove sharp magnitude spikes from a 1-D spectrum via rolling-median MAD.
 
@@ -1097,9 +1134,15 @@ def plot_IV_dVdI(data, ax=None, plot_type="iv", show_branches=True, color="k",
         xlabel = "Current (mA)"
         ylabel = "Voltage (mV)"
     elif plot_type == "dvdI":
-        x, y = I_ma, np.asarray(data["dVdI"], dtype=float)  # already Ohm
-        xlabel = "Current (mA)"
-        ylabel = r"dV/dI ($\Omega$)"
+        if data.get("dV_only"):
+            # No usable dI → plot LIA dV instead of dV/dI
+            x, y = I_ma, dV_uv
+            xlabel = "Current (mA)"
+            ylabel = r"dV ($\mu$V)  [dV-only]"
+        else:
+            x, y = I_ma, np.asarray(data["dVdI"], dtype=float)  # Ohm
+            xlabel = "Current (mA)"
+            ylabel = r"dV/dI ($\Omega$)"
     elif plot_type == "dv":
         x, y = I_ma, dV_uv
         xlabel = "Current (mA)"
@@ -1352,15 +1395,23 @@ def _i_edges(I, I_lo=None, I_hi=None):
 
 
 def _dvdi_strips(datasets, to_x=None):
-    """Per-temperature (x_sorted, dV/dI_sorted, T_set) strips for the 2D map.
+    """Per-temperature (x_sorted, Z_sorted, T_set) strips for the 2D map.
+
+    Z is dV/dI (Ω) by default, or the LIA dV voltage when the segment is in
+    ``dV_only`` mode (no usable dI).
 
     x is the current in mA (or ``to_x(I_mA)`` if given, e.g. current density).
-    Returns (strips, list_of_Z_arrays).
+    Returns (strips, list_of_Z_arrays, z_is_dV).
     """
     strips, all_Z = [], []
+    n_dV_only = 0
     for d in datasets:
         I = np.asarray(d["I"], dtype=float) * 1e3
-        Z = np.asarray(d["dVdI"], dtype=float)
+        if d.get("dV_only"):
+            Z = np.asarray(d["dV"], dtype=float)
+            n_dV_only += 1
+        else:
+            Z = np.asarray(d["dVdI"], dtype=float)
         Tset = float(d.get("T_setpoint", d.get("T_mean", np.nan)))
         m = np.isfinite(I) & np.isfinite(Z)
         if np.count_nonzero(m) < 2 or not np.isfinite(Tset):
@@ -1370,7 +1421,8 @@ def _dvdi_strips(datasets, to_x=None):
         order = np.argsort(x)
         strips.append((x[order], Z[order], Tset))
         all_Z.append(Z[order])
-    return strips, all_Z
+    z_is_dV = n_dV_only > 0 and n_dV_only == len(datasets)
+    return strips, all_Z, z_is_dV
 
 
 def _strip_height(datasets, T_step=None):
@@ -1390,16 +1442,24 @@ def _strip_height(datasets, T_step=None):
 
 
 def _save_dvdi_map(strips, all_Z, dT, Ts_valid, out_path,
-                   x_label=r"Current (mA)", clim_pct=(2, 98), title=None):
-    """Draw the filled-strip dV/dI map (one strip per setpoint) and save it."""
+                   x_label=r"Current (mA)", clim_pct=(2, 98), title=None,
+                   z_is_dV=False):
+    """Draw the filled-strip intensity map (one strip per setpoint) and save it.
+
+    Colour scale is dV/dI (Ω) by default, or the LIA dV voltage when
+    ``z_is_dV`` is True (no usable dI / ``--dI-T-range none``).
+    """
     all_Z = np.concatenate(all_Z)
+    z_name = "dV" if z_is_dV else "dV/dI"
+    z_unit = "V" if z_is_dV else "Ω"
+    cbar_label = r"dV (V)" if z_is_dV else r"dV/dI ($\Omega$)"
     print(f"  {all_Z.size:,} points from {len(strips)} temperature strip(s)  "
-          f"(no binning, ΔT strip = {dT:g} K)")
+          f"(no binning, ΔT strip = {dT:g} K, quantity={z_name})")
     vmin, vmax = np.nanpercentile(all_Z, list(clim_pct))
     if not np.isfinite(vmin) or not np.isfinite(vmax) or vmin == vmax:
         vmin, vmax = float(np.nanmin(all_Z)), float(np.nanmax(all_Z))
-    print(f"  dV/dI colour range ({clim_pct[0]}–{clim_pct[1]}th pct): "
-          f"{vmin:.3f} – {vmax:.3f} Ω")
+    print(f"  {z_name} colour range ({clim_pct[0]}–{clim_pct[1]}th pct): "
+          f"{vmin:.3g} – {vmax:.3g} {z_unit}")
 
     set_paper_style()
     fig, ax = plt.subplots(figsize=(8.6 / 2.54, 6.0 / 2.54),
@@ -1417,7 +1477,7 @@ def _save_dvdi_map(strips, all_Z, dT, Ts_valid, out_path,
             cmap=cmap, vmin=vmin, vmax=vmax,
             shading="flat", rasterized=True,
         )
-    fig.colorbar(im, ax=ax, label=r"dV/dI ($\Omega$)")
+    fig.colorbar(im, ax=ax, label=cbar_label)
     ax.set_xlabel(x_label)
     ax.set_ylabel("Temperature (K)")
     if title:
@@ -1465,11 +1525,13 @@ def plot_multi_temp_iv(datasets, output_prefix="multi_temp", figsize=(8.6, 6.0))
                 f"{output_prefix}_IV_{b}.pdf", figsize)
 
     dT, Ts_valid = _strip_height(datasets)
-    strips, all_Z = _dvdi_strips(datasets)
+    strips, all_Z, z_is_dV = _dvdi_strips(datasets)
     if strips:
-        _save_dvdi_map(strips, all_Z, dT, Ts_valid,
-                       f"{output_prefix}_dVdI_map.pdf",
-                       title="dV/dI Intensity Map")
+        map_title = "dV Intensity Map" if z_is_dV else "dV/dI Intensity Map"
+        map_name = (f"{output_prefix}_dV_map.pdf" if z_is_dV
+                    else f"{output_prefix}_dVdI_map.pdf")
+        _save_dvdi_map(strips, all_Z, dT, Ts_valid, map_name,
+                       title=map_title, z_is_dV=z_is_dV)
     print(f"Saved multi-T plots: {output_prefix}_*.pdf")
 
 
@@ -1513,20 +1575,24 @@ def plot_2d_dvdi_map_from_single_file(
             raise ValueError(
                 "--map-J requires a positive --area (µm²) to convert I → J."
             )
-        to_x = lambda I_mA: I_mA / (float(area_um2) * 1e-2)
+        to_x = lambda I_mA: 100 * (I_mA / float(area_um2))
         x_label = r"Current density (kA/cm$^2$)"
 
-    strips, all_Z = _dvdi_strips(datasets, to_x)
+    strips, all_Z, z_is_dV = _dvdi_strips(datasets, to_x)
     if not strips:
-        print("  No finite dV/dI points — map not produced.")
+        print("  No finite map points — map not produced.")
         return datasets
-    print(f"  dI sense R = {float(di_sense_R) if di_sense_R else 1e3:g} Ω  "
-          f"(dV/dI in Ω)")
+    if z_is_dV:
+        print("  [map] dV-only mode (no usable dI) — colour scale is LIA dV.")
+    else:
+        print(f"  dI sense R = {float(di_sense_R) if di_sense_R else 1e3:g} Ω  "
+              f"(dV/dI in Ω)")
 
     base = os.path.splitext(os.path.basename(filepath))[0]
-    out = f"{base}_dVdI_map" + ("_J" if map_J else "") + ".pdf"
+    out = (f"{base}_dV_map" if z_is_dV else f"{base}_dVdI_map")
+    out = out + ("_J" if map_J else "") + ".pdf"
     _save_dvdi_map(strips, all_Z, dT, Ts_valid, out,
-                   x_label=x_label, clim_pct=clim_pct)
+                   x_label=x_label, clim_pct=clim_pct, z_is_dV=z_is_dV)
     print(f"Saved: {out}")
     return datasets
 
@@ -1835,8 +1901,8 @@ def compute_iv_parameters(data, area_um2=1.0, rn_criterion=0.5, ic_span=10,
                          figsize=None, ic_I_min=None, ic_I_max=None,
                          rn_override_mOhm=None, rn_from_T_K=None,
                          advanced_outdir=None, advanced_quiet=False,
-                         ic_rho_frac=0.03, rho_k_noise=3.0, rho_smooth=5,
-                         rho_persist=3, rho_imin_frac=0.02,
+                         ic_rho_frac=0.03, rho_k_noise=5.0, rho_smooth=5,
+                         rho_persist=3, rho_imin_frac=0.01,
                          pre_jump_offset=3, use_jump_ic=True):
     """Compute Ic, Jc, R_N, Jc*R_N from I(V) data.
  
@@ -5693,14 +5759,18 @@ def segment_multi_t_iv(filepath, channel_dV="R2", channel_dI="X1",
         f"N_sweep={n_pps}  file_rows={n_total}"
     )
 
-    # Parse dI reliability window
+    # Parse dI reliability policy (None | "none" | (T_lo, T_hi))
+    dI_policy = _parse_dI_T_range_arg(dI_T_range)
     dI_lo = dI_hi = None
-    if dI_T_range is not None:
-        if len(dI_T_range) != 2:
-            raise ValueError("--dI-T-range expects exactly two floats: T_lo T_hi")
-        dI_lo, dI_hi = float(dI_T_range[0]), float(dI_T_range[1])
-        if dI_lo > dI_hi:
-            dI_lo, dI_hi = dI_hi, dI_lo
+    dV_only_all = False
+    if dI_policy == "none":
+        dV_only_all = True
+        print(
+            "  [dI-T-range] no usable dI at any temperature (policy=none).  "
+            "dV/dI will not be formed; maps and diagnostics plot dV only."
+        )
+    elif isinstance(dI_policy, tuple):
+        dI_lo, dI_hi = dI_policy
         print(
             f"  [dI-T-range] reliable dI window: [{dI_lo:g}, {dI_hi:g}] K.  "
             f"Outside this window the average dI spectrum from the window "
@@ -5709,7 +5779,7 @@ def segment_multi_t_iv(filepath, channel_dV="R2", channel_dI="X1",
         )
 
     def _pack(sub, branch, is_bf, T_set, use_measured_dI=True,
-              avg_dI_I=None, avg_dI_val=None):
+              avg_dI_I=None, avg_dI_val=None, dV_only=False):
         I = sub["Current (A)"].to_numpy(dtype=float)
         if len(I) < min_points or (np.nanmax(I) - np.nanmin(I) < 1e-9):
             return None
@@ -5733,7 +5803,11 @@ def segment_multi_t_iv(filepath, channel_dV="R2", channel_dI="X1",
             else theta_dV
         )
 
-        if use_measured_dI:
+        if dV_only:
+            # No usable dI: keep dV, leave dI / dVdI undefined
+            dI = np.full(len(I), np.nan)
+            dVdI = np.full(len(I), np.nan)
+        elif use_measured_dI:
             dVdI = _phase_corrected_dVdI(dI_V, dV, theta_dI, theta_dV, R_s)
             with np.errstate(divide="ignore", invalid="ignore"):
                 dI = np.where(np.abs(dVdI) > 1e-30, dV / dVdI, np.nan)
@@ -5743,7 +5817,6 @@ def segment_multi_t_iv(filepath, channel_dV="R2", channel_dI="X1",
                 dVdI = np.full(len(I), np.nan)
                 dI = np.full(len(I), np.nan)
             else:
-                # Interpolate average physical dI onto the local I grid
                 dI = np.interp(I, avg_dI_I, avg_dI_val,
                                left=np.nan, right=np.nan)
                 with np.errstate(divide="ignore", invalid="ignore"):
@@ -5765,7 +5838,8 @@ def segment_multi_t_iv(filepath, channel_dV="R2", channel_dI="X1",
             "T_label": f"{float(T_set):.1f}",
             "n_forward": int(np.sum(branch == "forward")),
             "n_backward": int(np.sum(branch == "backward")),
-            "dI_from_average": not use_measured_dI,
+            "dI_from_average": (not use_measured_dI) and (not dV_only),
+            "dV_only": bool(dV_only),
         }
 
     datasets = []
@@ -5811,15 +5885,24 @@ def segment_multi_t_iv(filepath, channel_dV="R2", channel_dI="X1",
             if iv_bf:
                 fwd_only.append(T_set)
 
-        in_window = (
-            dI_lo is None
-            or (dI_lo - 1e-9 <= T_set <= dI_hi + 1e-9)
-        )
-        packed = _pack(sub, branch, is_bf, T_set, use_measured_dI=in_window)
+        if dV_only_all:
+            in_window = False
+            packed = _pack(sub, branch, is_bf, T_set, dV_only=True)
+        else:
+            in_window = (
+                dI_lo is None
+                or (dI_lo - 1e-9 <= T_set <= dI_hi + 1e-9)
+            )
+            # When a window is set, outer temperatures are marked for later
+            # average mapping (use_measured_dI=False); they get dI_from_average.
+            packed = _pack(
+                sub, branch, is_bf, T_set,
+                use_measured_dI=in_window if dI_lo is not None else True,
+            )
         if packed is None:
             dropped.append(T_set)
             continue
-        if in_window:
+        if (not dV_only_all) and in_window and dI_lo is not None:
             # Collect reliable (I, dI) for later averaging
             mask = np.isfinite(packed["I"]) & np.isfinite(packed["dI"])
             if np.count_nonzero(mask) >= 2:
@@ -5883,10 +5966,22 @@ def segment_multi_t_iv(filepath, channel_dV="R2", channel_dI="X1",
             f"{n_peaks_cleaned} MAD peak(s) cleaned)."
         )
     elif dI_lo is not None:
+        # Window was requested but nothing usable inside it → fall back to dV-only
         print(
             "  [dI-T-range] WARNING: no usable spectra inside the requested "
-            f"window [{dI_lo:g}, {dI_hi:g}] K — all temperatures keep their "
-            "raw (possibly invalid) dI."
+            f"window [{dI_lo:g}, {dI_hi:g}] K — switching all temperatures to "
+            "dV-only (no dV/dI)."
+        )
+        for d in datasets:
+            d["dI"] = np.full_like(d["I"], np.nan, dtype=float)
+            d["dVdI"] = np.full_like(d["I"], np.nan, dtype=float)
+            d["dI_from_average"] = False
+            d["dV_only"] = True
+    elif dV_only_all:
+        n_dv = sum(1 for d in datasets if d.get("dV_only"))
+        print(
+            f"  [dI-T-range] {n_dv} temperature(s) in dV-only mode "
+            "(no dV/dI formed)."
         )
 
     _report_segment_issues(len(setpoints), len(datasets), missing, fwd_only,
@@ -6916,13 +7011,16 @@ def _add_IV_dVdI_parser(subparsers):
     p.add_argument("--channel-dI", type=str, default="X1",
                     help="LIA channel for dI, e.g. 'X1', 'R1', 'Y1' "
                          "(default: X1). Legacy integer (e.g. 1 → X1) still accepted.")
-    p.add_argument("--dI-T-range", nargs=2, type=float, default=None,
-                    metavar=("T_LO", "T_HI"),
-                    help="Temperature window (K) in which the measured dI is "
-                         "trusted. Outside this window the average point-to-point "
-                         "dI spectrum from the window is mapped onto each "
-                         "temperature's current grid and used for dV/dI. "
-                         "If omitted the normal per-temperature dI is used everywhere.")
+    p.add_argument("--dI-T-range", nargs="+", default=None,
+                    metavar="T_LO T_HI | none",
+                    help="dI reliability policy. "
+                         "Two floats T_LO T_HI: measured dI is trusted only inside "
+                         "that window; outside, the MAD-cleaned average dI spectrum "
+                         "from the window is mapped onto each temperature's current "
+                         "grid. "
+                         "The single token 'none' (or 'None'): no usable dI at any T "
+                         "— dV/dI is not formed and maps/diagnostics plot dV only. "
+                         "If the flag is omitted, measured dI is used at every T.")
     p.add_argument("--errorbars", action="store_true")
     p.add_argument("-o", "--output", default="IV_plot.pdf")
     p.add_argument("--figsize", nargs=2, type=float, default=(8.6, 6.0),

@@ -124,8 +124,8 @@ class IVData:
     """Container returned by ``load_iv`` / ``load_multi_t_iv``."""
     I: np.ndarray          # current (A), shape (n_points,)
     V: np.ndarray          # voltage (V)
-    dVdI: np.ndarray       # differential resistance (Ohm)
-    G: np.ndarray          # differential conductance (S) = 1/dVdI
+    dVdI: np.ndarray       # differential resistance (Ohm); NaN if dV_only
+    G: np.ndarray          # differential conductance (S) = 1/dVdI; NaN if dV_only
     T: Optional[np.ndarray] = None
     T_setpoint: Optional[float] = None   # nominal T for multi-T segments
     branch: Optional[np.ndarray] = None
@@ -134,10 +134,13 @@ class IVData:
     R_sense: float = 0.0
     label: str = ""
     path: str = ""
+    dV: Optional[np.ndarray] = None      # LIA dV voltage (V); set when available
+    dV_only: bool = False                # True → no usable dI; plot dV not G/dVdI
     I_full: Optional[np.ndarray] = field(default=None, repr=False)
     V_full: Optional[np.ndarray] = field(default=None, repr=False)
     dVdI_full: Optional[np.ndarray] = field(default=None, repr=False)
     G_full: Optional[np.ndarray] = field(default=None, repr=False)
+    dV_full: Optional[np.ndarray] = field(default=None, repr=False)
     branch_full: Optional[np.ndarray] = field(default=None, repr=False)
 
 
@@ -181,6 +184,82 @@ def _phase_corrected_dVdI(
 
     bad = (~np.isfinite(dVdI)) | (np.abs(R1) < 1e-30)
     return np.where(bad, np.nan, dVdI)
+
+
+def _parse_dI_T_range_arg(raw):
+    """
+    Normalise CLI ``--dI-T-range``.
+
+    Returns
+    -------
+    None
+        Flag omitted → measured dI at every T.
+    "none"
+        No usable dI → dV-only.
+    (T_lo, T_hi)
+        Trusted measured-dI window; average+MAD outside.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, (list, tuple)):
+        tokens = [str(x).strip() for x in raw]
+    else:
+        tokens = [str(raw).strip()]
+    if len(tokens) == 1 and tokens[0].lower() in ("none", "nan", "null"):
+        return "none"
+    if len(tokens) == 2:
+        try:
+            lo, hi = float(tokens[0]), float(tokens[1])
+        except ValueError as exc:
+            raise ValueError(
+                "--dI-T-range expects two floats T_LO T_HI, or the token 'none'."
+            ) from exc
+        if lo > hi:
+            lo, hi = hi, lo
+        return (lo, hi)
+    raise ValueError(
+        "--dI-T-range expects two floats T_LO T_HI, or the token 'none' "
+        f"(got {tokens!r})."
+    )
+
+
+def _mad_clean_spectrum(y, window=11, mad_thresh=5.0):
+    """Hampel (rolling-median MAD) peak clean; returns (cleaned, n_cleaned)."""
+    y = np.asarray(y, dtype=float).copy()
+    n = len(y)
+    if n < 3:
+        return y, 0
+    w = int(window)
+    if w < 3:
+        w = 3
+    if w % 2 == 0:
+        w += 1
+    half = w // 2
+    med = np.full(n, np.nan)
+    for i in range(n):
+        lo = max(0, i - half)
+        hi = min(n, i + half + 1)
+        finite = y[lo:hi][np.isfinite(y[lo:hi])]
+        if len(finite):
+            med[i] = np.median(finite)
+    resid = y - med
+    finite_resid = resid[np.isfinite(resid)]
+    if len(finite_resid) < 3:
+        return y, 0
+    mad = float(np.median(np.abs(finite_resid)))
+    finite_y = y[np.isfinite(y)]
+    y_scale = float(np.median(np.abs(finite_y))) if len(finite_y) else 0.0
+    scale = max(
+        1.4826 * mad if np.isfinite(mad) else 0.0,
+        1e-3 * y_scale if np.isfinite(y_scale) else 0.0,
+    )
+    if scale < 1e-30:
+        return y, 0
+    peak_mask = np.isfinite(resid) & (np.abs(resid) > mad_thresh * scale)
+    n_cleaned = int(np.count_nonzero(peak_mask))
+    if n_cleaned:
+        y[peak_mask] = med[peak_mask]
+    return y, n_cleaned
 
 
 def _label_branches(n_total: int, n_points: int, is_bf: bool) -> np.ndarray:
@@ -272,6 +351,8 @@ def load_iv(
         T=T_full[sl] if T_full is not None else None,
         branch=branch_full[sl], is_bf=is_bf, n_points=n_points,
         R_sense=R_sense, label=label, path=csv_path,
+        dV=np.asarray(R2[sl], dtype=float),
+        dV_full=np.asarray(R2, dtype=float),
         I_full=I_full, V_full=V_full, dVdI_full=dVdI_full,
         G_full=G_full, branch_full=branch_full,
     )
@@ -324,7 +405,7 @@ def load_multi_t_iv(
     csv_path: str,
     R_sense: float,
     n_points: int,
-    is_bf: bool = True,
+    is_bf: bool = False,
     T_grid_initial: Optional[float] = None,
     T_grid_final: Optional[float] = None,
     T_step: Optional[float] = None,
@@ -332,6 +413,7 @@ def load_multi_t_iv(
     channel_dV: str = "R2",
     theta_dI: str = "theta1",
     theta_dV: str = "theta2",
+    dI_T_range=None,
 ) -> tuple[list[IVData], float, float]:
     """
     Split a multi-T rack IV file into one ``IVData`` per temperature setpoint.
@@ -339,6 +421,12 @@ def load_multi_t_iv(
     Always segments the **full** grid encoded in the filename (or explicit
     grid arguments). Plot-range filtering (``--T-initial`` / ``--T-final``)
     is applied later so colours stay anchored to the full data set.
+
+    ``dI_T_range`` policy (same as plot_csv_data.py):
+      * omitted / None → measured phase-corrected dI at every T
+      * ``"none"`` → no usable dI; store LIA dV and set ``dV_only=True``
+      * ``(T_lo, T_hi)`` → measured dI inside the window; outside, MAD-cleaned
+        average dI spectrum from the window mapped onto each current grid
 
     Returns
     -------
@@ -353,9 +441,14 @@ def load_multi_t_iv(
     I_all, V_all, X1, R2, th1, th2, T_all = _extract_channels(
         df, channel_dI, channel_dV, theta_dI, theta_dV, csv_path,
     )
+    # R2 is the LIA dV channel voltage
+    dV_all = np.asarray(R2, dtype=float)
     dVdI_all = _phase_corrected_dVdI(X1, R2, th1, th2, R_sense)
     with np.errstate(divide="ignore", invalid="ignore"):
         G_all = np.where(np.abs(dVdI_all) > 1e-30, 1.0 / dVdI_all, np.nan)
+        dI_phys_all = np.where(
+            np.abs(dVdI_all) > 1e-30, dV_all / dVdI_all, np.nan
+        )
 
     T_grid = _build_T_grid(T_grid_initial, T_grid_final, T_step, csv_path)
     stride = (2 * n_points - 1) if is_bf else n_points
@@ -375,32 +468,125 @@ def load_multi_t_iv(
             stacklevel=2,
         )
 
+    policy = _parse_dI_T_range_arg(dI_T_range)
+    dV_only_all = policy == "none"
+    dI_lo = dI_hi = None
+    if dV_only_all:
+        print(
+            "  [dI-T-range] no usable dI at any temperature (policy=none).  "
+            "Plots will use LIA dV only."
+        )
+    elif isinstance(policy, tuple):
+        dI_lo, dI_hi = policy
+        print(
+            f"  [dI-T-range] reliable dI window: [{dI_lo:g}, {dI_hi:g}] K.  "
+            f"Outside: MAD-cleaned average dI spectrum mapped onto each "
+            f"temperature's current grid."
+        )
+
     n_seg = min(len(T_grid), n_total // stride)
     datasets: list[IVData] = []
+    reliable_packs = []  # (I, dI_phys) inside the trusted window
 
     for k in range(n_seg):
         i0 = k * stride
         i1 = i0 + stride
         block_I = I_all[i0:i1]
         block_V = V_all[i0:i1]
+        block_dV = dV_all[i0:i1]
         block_dVdI = dVdI_all[i0:i1]
         block_G = G_all[i0:i1]
+        block_dI = dI_phys_all[i0:i1]
         block_T = T_all[i0:i1] if T_all is not None else None
         branch_full = _label_branches(len(block_I), n_points, is_bf)
 
         sl = slice(0, n_points)
         Tset = float(T_grid[k])
         label = f"{Tset:g} K"
+        dV_only = dV_only_all
+
+        if dV_only:
+            block_dVdI = np.full_like(block_I, np.nan)
+            block_G = np.full_like(block_I, np.nan)
+        elif dI_lo is not None:
+            in_window = dI_lo - 1e-9 <= Tset <= dI_hi + 1e-9
+            if in_window:
+                mask = np.isfinite(block_I[sl]) & np.isfinite(block_dI[sl])
+                if np.count_nonzero(mask) >= 2:
+                    reliable_packs.append(
+                        (block_I[sl][mask].copy(), block_dI[sl][mask].copy())
+                    )
+            else:
+                # Placeholder — replaced after average is built
+                block_dVdI = np.full_like(block_I, np.nan)
+                block_G = np.full_like(block_I, np.nan)
 
         datasets.append(IVData(
-            I=block_I[sl], V=block_V[sl], dVdI=block_dVdI[sl], G=block_G[sl],
+            I=block_I[sl], V=block_V[sl],
+            dVdI=block_dVdI[sl], G=block_G[sl],
             T=block_T[sl] if block_T is not None else None,
             T_setpoint=Tset,
             branch=branch_full[sl], is_bf=is_bf, n_points=n_points,
             R_sense=R_sense, label=label, path=csv_path,
+            dV=block_dV[sl], dV_only=dV_only,
             I_full=block_I, V_full=block_V, dVdI_full=block_dVdI,
-            G_full=block_G, branch_full=branch_full,
+            G_full=block_G, dV_full=block_dV, branch_full=branch_full,
         ))
+
+    # Average + MAD clean for outer temperatures
+    if dI_lo is not None and reliable_packs:
+        I_min = min(p[0].min() for p in reliable_packs)
+        I_max = max(p[0].max() for p in reliable_packs)
+        n_grid_pts = max(len(p[0]) for p in reliable_packs)
+        I_common = np.linspace(I_min, I_max, n_grid_pts)
+        dI_stack = []
+        for I_r, dI_r in reliable_packs:
+            order = np.argsort(I_r)
+            dI_stack.append(np.interp(
+                I_common, I_r[order], dI_r[order], left=np.nan, right=np.nan,
+            ))
+        avg_dI = np.nanmean(np.vstack(dI_stack), axis=0)
+        avg_dI, n_peaks = _mad_clean_spectrum(avg_dI, window=11, mad_thresh=5.0)
+        good = np.isfinite(avg_dI)
+        avg_I, avg_val = I_common[good], avg_dI[good]
+
+        n_outer = 0
+        for i, d in enumerate(datasets):
+            Tset = float(d.T_setpoint)
+            if dI_lo - 1e-9 <= Tset <= dI_hi + 1e-9:
+                continue
+            dI_m = np.interp(d.I, avg_I, avg_val, left=np.nan, right=np.nan)
+            dV = d.dV if d.dV is not None else np.full_like(d.I, np.nan)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                dVdI_m = np.where(np.abs(dI_m) > 1e-30, dV / dI_m, np.nan)
+                G_m = np.where(np.abs(dVdI_m) > 1e-30, 1.0 / dVdI_m, np.nan)
+            d.dVdI = dVdI_m
+            d.G = G_m
+            # Also update full arrays (forward segment length = n_points)
+            if d.dVdI_full is not None and len(d.dVdI_full) >= len(dVdI_m):
+                d.dVdI_full = d.dVdI_full.copy()
+                d.G_full = d.G_full.copy()
+                d.dVdI_full[:len(dVdI_m)] = dVdI_m
+                d.G_full[:len(G_m)] = G_m
+            n_outer += 1
+        n_inner = len(datasets) - n_outer
+        print(
+            f"  [dI-T-range] {n_inner} temperature(s) used measured dI; "
+            f"{n_outer} used average dI from [{dI_lo:g}, {dI_hi:g}] K "
+            f"({len(reliable_packs)} spectra averaged, {n_peaks} MAD peak(s) cleaned)."
+        )
+    elif dI_lo is not None:
+        print(
+            f"  [dI-T-range] WARNING: no usable spectra in [{dI_lo:g}, {dI_hi:g}] K "
+            "— switching all temperatures to dV-only."
+        )
+        for d in datasets:
+            d.dV_only = True
+            d.dVdI = np.full_like(d.I, np.nan)
+            d.G = np.full_like(d.I, np.nan)
+            if d.dVdI_full is not None:
+                d.dVdI_full = np.full_like(d.dVdI_full, np.nan)
+                d.G_full = np.full_like(d.G_full, np.nan)
 
     Ts = np.array([float(d.T_setpoint) for d in datasets])
     T_full_min = float(Ts.min()) if len(Ts) else float("nan")
@@ -424,6 +610,7 @@ _BASE_UNIT = {
     "I": "A",
     "G": "S",
     "dVdI": r"$\Omega$",
+    "dV": "V",
 }
 
 
@@ -461,13 +648,45 @@ def _axis_label(quantity: str, scale: float) -> str:
     base = _BASE_UNIT[quantity]
     prefix, _ = _si_prefix(scale)
     if quantity == "dVdI":
-        # base already contains mathtext Omega
         if prefix:
             return rf"$dV/dI$ ({prefix}$\Omega$)"
         return r"$dV/dI$ ($\Omega$)"
+    if quantity == "dV":
+        unit = f"{prefix}V" if prefix else "V"
+        return rf"$dV$ ({unit})"
     symbol = {"V": "V", "I": "I", "G": "G"}[quantity]
     unit = f"{prefix}{base}" if prefix else base
     return rf"${symbol}$ ({unit})"
+
+
+def _y_from_data(d: "IVData", quantity: str, use_full: bool = False) -> np.ndarray:
+    """Select the y-array for plotting; honour dV_only mode."""
+    qty = quantity
+    if getattr(d, "dV_only", False) and qty in ("G", "dVdI"):
+        qty = "dV"
+    if use_full:
+        if qty == "G":
+            return d.G_full
+        if qty == "dVdI":
+            return d.dVdI_full
+        if qty == "dV":
+            return d.dV_full if d.dV_full is not None else d.dV
+    if qty == "G":
+        return d.G
+    if qty == "dVdI":
+        return d.dVdI
+    if qty == "dV":
+        return d.dV if d.dV is not None else np.full_like(d.I, np.nan)
+    raise ValueError(f"Unknown quantity {quantity!r}")
+
+
+def _effective_quantity(datasets, quantity: str) -> str:
+    """If every dataset is dV_only, force the plotted quantity to dV."""
+    if datasets and all(getattr(d, "dV_only", False) for d in (
+        datasets if isinstance(datasets, (list, tuple)) else [datasets]
+    )):
+        return "dV"
+    return quantity
 
 
 def _fmt_limit_with_unit(value: float, quantity: str, scale: float) -> str:
@@ -482,6 +701,13 @@ def _fmt_limit_with_unit(value: float, quantity: str, scale: float) -> str:
         plain_prefix = "µ" if prefix == r"$\mu$" else prefix
         unit = f"{plain_prefix}{base}"
     return f"{value:g} {unit}"
+
+
+def _style_from_points_line(plot_points_line: bool) -> tuple[str, str]:
+    """Return (marker, linestyle) for scatter-only or scatter+line."""
+    if plot_points_line:
+        return ".", "-"
+    return ".", "none"
 
 
 def plot_G_vs_V(
@@ -499,6 +725,7 @@ def plot_G_vs_V(
     marker: str = ".",
     markersize: float = 6,
     linestyle: str = "none",
+    plot_points_line: bool = False,
     alpha: float = 0.9,
     show: bool = True,
     title: Optional[str] = None,
@@ -508,6 +735,9 @@ def plot_G_vs_V(
         datasets = [data]
     else:
         datasets = list(data)
+
+    if plot_points_line:
+        marker, linestyle = _style_from_points_line(True)
 
     if ax is None:
         set_paper_style()
@@ -519,11 +749,12 @@ def plot_G_vs_V(
         "color", ["k", "C0", "C1", "C2", "C3"]
     )
 
+    plot_qty = _effective_quantity(datasets, quantity)
     for i, d in enumerate(datasets):
         c = color if color is not None else cycle[i % len(cycle)]
         if use_full and d.is_bf and d.V_full is not None:
             x_raw = d.V_full if x_quantity == "V" else d.I_full
-            y_raw = d.G_full if quantity == "G" else d.dVdI_full
+            y_raw = _y_from_data(d, plot_qty, use_full=True)
             br = d.branch_full
             for bname, bcolor in (("forward", c), ("backward", "C3")):
                 m = br == bname
@@ -537,7 +768,7 @@ def plot_G_vs_V(
                 )
         else:
             x_raw = d.V if x_quantity == "V" else d.I
-            y_raw = d.G if quantity == "G" else d.dVdI
+            y_raw = _y_from_data(d, plot_qty, use_full=False)
             ax.plot(
                 x_raw * x_scale, y_raw * y_scale,
                 marker=marker, markersize=markersize,
@@ -548,7 +779,7 @@ def plot_G_vs_V(
     if xlabel is None:
         xlabel = _axis_label(x_quantity, x_scale)
     if ylabel is None:
-        ylabel = _axis_label(quantity, y_scale)
+        ylabel = _axis_label(plot_qty, y_scale)
 
     ax.set_xlabel(xlabel)
     ax.set_ylabel(ylabel)
@@ -592,6 +823,43 @@ def _color_for_T(T: float, T_min: float, T_max: float):
     return cmap((float(T) - T_min) / (T_max - T_min))
 
 
+def _xy_from_dataset(
+    d: IVData,
+    quantity: str,
+    x_quantity: str,
+    use_full: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return (x_raw, y_raw) for one dataset in SI units."""
+    if use_full and d.is_bf and d.V_full is not None:
+        x_raw = d.V_full if x_quantity == "V" else d.I_full
+        y_raw = _y_from_data(d, quantity, use_full=True)
+    else:
+        x_raw = d.V if x_quantity == "V" else d.I
+        y_raw = _y_from_data(d, quantity, use_full=False)
+    return np.asarray(x_raw, dtype=float), np.asarray(y_raw, dtype=float)
+
+
+def _first_curve_y_minimum(
+    datasets: Sequence[IVData],
+    quantity: str,
+    x_quantity: str,
+    use_full: bool,
+) -> tuple[float, float, float]:
+    """
+    On the first temperature curve, find the finite point with smallest y.
+
+    Returns (x_ref, y_min_SI, T_first).  y_min is used only to set the lower
+    axis limit so the valley of the first trace stays inside the window.
+    """
+    d0 = datasets[0]
+    x0, y0 = _xy_from_dataset(d0, quantity, x_quantity, use_full)
+    finite = np.isfinite(x0) & np.isfinite(y0)
+    if not np.any(finite):
+        raise ValueError("Cannot find y-minimum on first curve: no finite points.")
+    idx = int(np.nanargmin(np.where(finite, y0, np.nan)))
+    return float(x0[idx]), float(y0[idx]), _T_key(d0)
+
+
 def plot_waterfall(
     datasets: Sequence[IVData],
     ax: Optional[Axes] = None,
@@ -609,23 +877,31 @@ def plot_waterfall(
     marker: str = ".",
     markersize: float = 3,
     linestyle: str = "none",
+    plot_points_line: bool = False,
     alpha: float = 0.85,
     show_colorbar: bool = True,
     show: bool = True,
     title: Optional[str] = None,
-) -> tuple[Figure, Axes]:
+) -> tuple[Figure, Axes, float]:
     """
     Offset-stack of G (or dV/dI) vs V or I for a temperature series.
 
-    Each curve is shifted by ``k * offset`` in **SI units** of the y-quantity
-    (S or Ω); data and offset are then multiplied by ``y_scale`` so the
-    visual spacing is preserved when the axis unit changes.
+    Curves are plotted as absolute SI values plus a vertical stack offset:
 
-    Colours use the **full** temperature range ``[T_norm_min, T_norm_max]``
-    (defaults to the min/max of *datasets*), so a cold subset stays blue.
+        y_plot = (y_raw + k * offset) * y_scale
+
+    The y-minimum of the first plotted temperature is reported for diagnostics
+    only; ylim lower edge is controlled by the user ``--ylim``.
+
+    Returns
+    -------
+    fig, ax, y_min_first_si
     """
     if not datasets:
         raise ValueError("plot_waterfall: empty dataset list.")
+
+    if plot_points_line:
+        marker, linestyle = _style_from_points_line(True)
 
     datasets = sorted(datasets, key=_T_key)
     Ts = np.array([_T_key(d) for d in datasets])
@@ -638,15 +914,18 @@ def plot_waterfall(
     else:
         fig = ax.figure
 
-    for k, d in enumerate(datasets):
-        if use_full and d.is_bf and d.V_full is not None:
-            x_raw = d.V_full if x_quantity == "V" else d.I_full
-            y_raw = d.G_full if quantity == "G" else d.dVdI_full
-        else:
-            x_raw = d.V if x_quantity == "V" else d.I
-            y_raw = d.G if quantity == "G" else d.dVdI
+    plot_qty = _effective_quantity(datasets, quantity)
 
-        # offset is SI; scale data and offset together
+    x_ref, y_min_first, T_first = _first_curve_y_minimum(
+        datasets, plot_qty, x_quantity, use_full,
+    )
+    print(
+        f"  [waterfall] first plotted T={T_first:g} K: "
+        f"y-min={y_min_first:.6g} SI at x={x_ref:.6g} ({x_quantity})"
+    )
+
+    for k, d in enumerate(datasets):
+        x_raw, y_raw = _xy_from_dataset(d, plot_qty, x_quantity, use_full)
         y_plot = (y_raw + k * offset) * y_scale
         ax.plot(
             x_raw * x_scale, y_plot,
@@ -660,7 +939,7 @@ def plot_waterfall(
     if xlabel is None:
         xlabel = _axis_label(x_quantity, x_scale)
     if ylabel is None:
-        base = _axis_label(quantity, y_scale)
+        base = _axis_label(plot_qty, y_scale)
         if offset:
             off_scaled = offset * y_scale
             ylabel = base + f"  + offset ({off_scaled:g} / curve)"
@@ -683,7 +962,7 @@ def plot_waterfall(
     fig.tight_layout()
     if show:
         plt.show()
-    return fig, ax
+    return fig, ax, y_min_first
 
 
 # ---------------------------------------------------------------------------
@@ -768,6 +1047,7 @@ def _expand_ylim_for_waterfall(
     n_curves: int,
     offset: float,
     y_scale: float = 1.0,
+    y_min_first_si: Optional[float] = None,
 ) -> Optional[list[float]]:
     """
     Map a single-T y-window (in *scaled* plot units) onto the waterfall stack.
@@ -775,6 +1055,11 @@ def _expand_ylim_for_waterfall(
     Curve k is drawn at ``(y_SI + k * offset_SI) * y_scale``, so the top of
     the stack sits ``(n_curves - 1) * offset * y_scale`` above the single-T
     ymax (offset is SI; ylim is already scaled).
+
+    The lower edge is taken from the user window as-is.  ``y_min_first_si`` is
+    accepted for API compatibility / diagnostics but is **not** used to pull
+    ymin downward (that previously opened a large empty band when the first
+    plotted curve had a pathological or far-below-feature minimum).
     """
     if ylim_single is None:
         return None
@@ -896,6 +1181,14 @@ def _build_parser() -> argparse.ArgumentParser:
             "Colour is taken from the full data-set range. No offset."
         ),
     )
+    p.add_argument(
+        "--plot-T", type=float, nargs="+", default=None, metavar="T",
+        help=(
+            "With --multi-t: plot only these temperatures (K). Each value is "
+            "matched to the closest setpoint. Colours still use the full "
+            "data-set range. Example: --plot-T 2 3.5 10 25.5"
+        ),
+    )
 
     p.add_argument(
         "--R", "--R-sense", type=float, nargs="+", required=True, dest="R_sense",
@@ -907,8 +1200,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Points per sweep direction. One value, or one per file.",
     )
     p.add_argument(
-        "--bf", type=_parse_bool_token, nargs="+", default=["0"], metavar="BOOL",
-        help="Back-and-forth flag(s). One value, or one per file.",
+        "--bf", type=_parse_bool_token, nargs="+", default=[False], metavar="BOOL",
+        help=(
+            "Back-and-forth flag(s). Default: 0 (not BF) for every pipeline. "
+            "One value for all files, or one value per file. "
+            "Accepts 0/1, true/false, yes/no."
+        ),
     )
 
     # plot window in temperature (filters curves; does not change colormap)
@@ -941,8 +1238,20 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
 
-    p.add_argument("--quantity", choices=["G", "dVdI"], default="G",
-                   help="Vertical axis quantity.")
+    p.add_argument("--quantity", choices=["G", "dVdI", "dV"], default="G",
+                   help="Vertical axis quantity. Forced to dV when "
+                        "--dI-T-range none (no usable dI).")
+    p.add_argument(
+        "--dI-T-range", nargs="+", default=None,
+        metavar="T_LO T_HI | none",
+        help=(
+            "dI reliability policy for multi-T files. "
+            "Two floats T_LO T_HI: measured dI trusted inside the window; "
+            "outside, MAD-cleaned average dI from the window is used. "
+            "Token 'none': no usable dI at any T — plot LIA dV only. "
+            "Omitted: measured dI at every temperature."
+        ),
+    )
     p.add_argument(
         "--x-scale", type=float, nargs="+", default=[1.0],
         metavar="S",
@@ -980,6 +1289,14 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="Legend labels (one per file; single-T mode).")
     p.add_argument("--use-full", action="store_true",
                    help="Plot both forward and backward branches when bf.")
+    p.add_argument(
+        "--plot-points-line", action="store_true",
+        help=(
+            "Draw markers connected by a line (same colour) instead of "
+            "markers only. Applies to single-T, single-T-from-multi-T, "
+            "and waterfall pipelines."
+        ),
+    )
 
     p.add_argument(
         "--final", action="store_true",
@@ -1018,6 +1335,33 @@ def _filter_by_T_window(
             continue
         out.append(d)
     return out
+
+
+def _filter_by_T_list(
+    datasets: list[IVData],
+    T_list: Sequence[float],
+) -> list[IVData]:
+    """
+    Keep one curve per requested temperature (closest setpoint).
+
+    Order follows the sorted unique setpoints that were matched, so the
+    waterfall still stacks from cold to warm.
+    """
+    if not datasets:
+        return []
+    Ts = np.array([_T_key(d) for d in datasets])
+    chosen_idx: list[int] = []
+    for T_req in T_list:
+        idx = int(np.argmin(np.abs(Ts - float(T_req))))
+        if idx not in chosen_idx:
+            chosen_idx.append(idx)
+        print(
+            f"  [plot-T] requested {float(T_req):g} K → closest setpoint "
+            f"{Ts[idx]:g} K (index {idx}/{len(datasets)-1})"
+        )
+    # sort by temperature for a consistent waterfall
+    chosen_idx.sort(key=lambda i: Ts[i])
+    return [datasets[i] for i in chosen_idx]
 
 
 def _pick_single_T(datasets: list[IVData], T_target: float) -> IVData:
@@ -1061,9 +1405,22 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             T_grid_initial=args.T_grid_initial,
             T_grid_final=args.T_grid_final,
             T_step=args.T_step,
+            dI_T_range=getattr(args, "dI_T_range", None),
         )
+        # If every segment is dV-only, force plotted quantity to dV
+        if all_datasets and all(getattr(d, "dV_only", False) for d in all_datasets):
+            if args.quantity in ("G", "dVdI"):
+                print(
+                    f"  [dI-T-range] overriding --quantity {args.quantity} → dV "
+                    "(no usable dI)."
+                )
+                args.quantity = "dV"
+                y_qty = "dV"
         if not all_datasets:
             raise SystemExit("No temperature segments extracted.")
+
+        if args.plot_single_T is not None and args.plot_T is not None:
+            raise SystemExit("Use only one of --plot-single-T and --plot-T.")
 
         # --- single temperature from multi-T file ---
         if args.plot_single_T is not None:
@@ -1073,7 +1430,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             fig_v, ax_v = plot_G_vs_V(
                 d, quantity=args.quantity, x_quantity="V",
                 x_scale=x_scale_V, y_scale=y_scale_V,
-                use_full=args.use_full, color=color, show=False,
+                use_full=args.use_full, color=color,
+                plot_points_line=args.plot_points_line, show=False,
                 title=rf"{args.quantity}$(V)$ at {_T_key(d):g} K",
             )
             _report_limits(
@@ -1089,7 +1447,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             fig_i, ax_i = plot_G_vs_V(
                 d, quantity=args.quantity, x_quantity="I",
                 x_scale=x_scale_I, y_scale=y_scale_I,
-                use_full=args.use_full, color=color, show=False,
+                use_full=args.use_full, color=color,
+                plot_points_line=args.plot_points_line, show=False,
                 title=rf"{args.quantity}$(I)$ at {_T_key(d):g} K",
             )
             out_i = None
@@ -1107,14 +1466,19 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             )
             return
 
-        # --- waterfall (possibly T-windowed) ---
-        datasets = _filter_by_T_window(
-            all_datasets, args.T_initial, args.T_final,
-        )
-        if not datasets:
-            raise SystemExit(
-                "No temperatures left after --T-initial/--T-final filter."
+        # --- waterfall (T list, T window, or full) ---
+        if args.plot_T is not None:
+            datasets = _filter_by_T_list(all_datasets, args.plot_T)
+            if not datasets:
+                raise SystemExit("No temperatures matched by --plot-T.")
+        else:
+            datasets = _filter_by_T_window(
+                all_datasets, args.T_initial, args.T_final,
             )
+            if not datasets:
+                raise SystemExit(
+                    "No temperatures left after --T-initial/--T-final filter."
+                )
         if args.T_initial is not None or args.T_final is not None:
             print(
                 f"  [plot window] showing {len(datasets)}/{len(all_datasets)} "
@@ -1126,14 +1490,25 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             )
 
         n_T = len(datasets)
+        title_v = r"$G(V)$" if args.quantity == "G" else r"$dV/dI(V)$"
+        title_i = r"$G(I)$" if args.quantity == "G" else r"$dV/dI(I)$"
+
+        fig_v, ax_v, y_min_V = plot_waterfall(
+            datasets,
+            quantity=args.quantity, x_quantity="V",
+            offset=args.offset,
+            x_scale=x_scale_V, y_scale=y_scale_V,
+            use_full=args.use_full,
+            T_norm_min=T_full_min, T_norm_max=T_full_max,
+            plot_points_line=args.plot_points_line,
+            show=False,
+            title=title_v,
+        )
         ylim_V_plot = _expand_ylim_for_waterfall(
             ylim_V, n_T, args.offset, y_scale=y_scale_V,
+            y_min_first_si=y_min_V,
         )
-        ylim_I_plot = _expand_ylim_for_waterfall(
-            ylim_I, n_T, args.offset, y_scale=y_scale_I,
-        )
-
-        if ylim_V is not None:
+        if ylim_V is not None and ylim_V_plot is not None:
             print(
                 f"  [limits] single-T ylim V "
                 f"[{_fmt_limit_with_unit(ylim_V[0], y_qty, y_scale_V)}, "
@@ -1144,31 +1519,6 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 f"({n_T} curves, offset={args.offset:g} SI "
                 f"→ {args.offset * y_scale_V:g} plot units)"
             )
-        if ylim_I is not None and ylim_I != ylim_V:
-            print(
-                f"  [limits] single-T ylim I "
-                f"[{_fmt_limit_with_unit(ylim_I[0], y_qty, y_scale_I)}, "
-                f"{_fmt_limit_with_unit(ylim_I[1], y_qty, y_scale_I)}] "
-                f"→ waterfall "
-                f"[{_fmt_limit_with_unit(ylim_I_plot[0], y_qty, y_scale_I)}, "
-                f"{_fmt_limit_with_unit(ylim_I_plot[1], y_qty, y_scale_I)}] "
-                f"({n_T} curves, offset={args.offset:g} SI "
-                f"→ {args.offset * y_scale_I:g} plot units)"
-            )
-
-        title_v = r"$G(V)$" if args.quantity == "G" else r"$dV/dI(V)$"
-        title_i = r"$G(I)$" if args.quantity == "G" else r"$dV/dI(I)$"
-
-        fig_v, ax_v = plot_waterfall(
-            datasets,
-            quantity=args.quantity, x_quantity="V",
-            offset=args.offset,
-            x_scale=x_scale_V, y_scale=y_scale_V,
-            use_full=args.use_full,
-            T_norm_min=T_full_min, T_norm_max=T_full_max,
-            show=False,
-            title=title_v,
-        )
         _report_limits(
             "V", xlim_V, ylim_V_plot,
             x_quantity="V", y_quantity=y_qty,
@@ -1179,20 +1529,36 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             xlim=xlim_V, ylim=ylim_V_plot, no_show=args.no_show,
         )
 
-        fig_i, ax_i = plot_waterfall(
+        fig_i, ax_i, y_min_I = plot_waterfall(
             datasets,
             quantity=args.quantity, x_quantity="I",
             offset=args.offset,
             x_scale=x_scale_I, y_scale=y_scale_I,
             use_full=args.use_full,
             T_norm_min=T_full_min, T_norm_max=T_full_max,
+            plot_points_line=args.plot_points_line,
             show=False,
             title=title_i,
+        )
+        ylim_I_plot = _expand_ylim_for_waterfall(
+            ylim_I, n_T, args.offset, y_scale=y_scale_I,
+            y_min_first_si=y_min_I,
         )
         out_i = None
         if args.output:
             root, ext = os.path.splitext(args.output)
             out_i = f"{root}_vs_I{ext or '.pdf'}"
+        if ylim_I is not None and ylim_I_plot is not None and ylim_I != ylim_V:
+            print(
+                f"  [limits] single-T ylim I "
+                f"[{_fmt_limit_with_unit(ylim_I[0], y_qty, y_scale_I)}, "
+                f"{_fmt_limit_with_unit(ylim_I[1], y_qty, y_scale_I)}] "
+                f"→ waterfall "
+                f"[{_fmt_limit_with_unit(ylim_I_plot[0], y_qty, y_scale_I)}, "
+                f"{_fmt_limit_with_unit(ylim_I_plot[1], y_qty, y_scale_I)}] "
+                f"({n_T} curves, offset={args.offset:g} SI "
+                f"→ {args.offset * y_scale_I:g} plot units)"
+            )
         _report_limits(
             "I", xlim_I, ylim_I_plot,
             x_quantity="I", y_quantity=y_qty,
@@ -1245,6 +1611,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         x_scale=x_scale_V,
         y_scale=y_scale_V,
         use_full=args.use_full,
+        plot_points_line=args.plot_points_line,
         show=False,
     )
     _report_limits(
