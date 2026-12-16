@@ -1,0 +1,95 @@
+================================================================================
+iv_conductance_plot.py — usage reference
+================================================================================
+Entry point:
+
+    python3 iv_conductance_plot.py [options]
+
+Goal
+----
+Phase-corrected differential conductance G(V) / dV/dI overlays and multi-T
+waterfalls.  Uses the same lock-in phase formula as plot_csv_data.py IV mode:
+
+    R1   = dI_V / cos(θ_dI · π/180)
+    dVdI = R_sense · dV_V / R1 · sign(cos((θ_dV − θ_dI)·π/180))
+    G    = 1 / dVdI
+
+Default mode is interactive (explore zoom / limits).  Use --final to write
+a publication PDF without opening a window.
+
+Typical invocations
+-------------------
+    # Interactive single-T test
+    python3 iv_conductance_plot.py sample_3K.csv --R 1000 --n-points 201
+
+    # Multi-T waterfall, trust dI only up to 13.5 K
+    python3 iv_conductance_plot.py --multi-t map_2to35K.csv \
+        --R 1000 --n-points 201 --bf 1 \
+        --dI-T-range 2 13.5 --quantity G --offset 0.05
+
+    # Publication PDF of selected temperatures
+    python3 iv_conductance_plot.py --multi-t map.csv --R 1000 --n-points 201 \
+        --plot-T 2 5 10 20 --final --xlim -2 2 --ylim 0 0.5 -o G_selected.pdf
+
+Arguments
+---------
+Input
+  csv_files              Single-T CSV path(s).
+  --multi-t CSV          Multi-temperature IV file → waterfall / selected T.
+  --plot-single-T T_K    With --multi-t: plot only the closest setpoint.
+  --plot-T T [T ...]     With --multi-t: plot only these temperatures.
+
+Hardware / segmentation
+  --R / --R-sense OHM    Sense resistor (required). One value or one per file.
+  --n-points N           Points per sweep direction (required).
+  --bf BOOL              Back-and-forth flag(s) (default: 0). Accepts 0/1,
+                         true/false, yes/no.
+  --T-grid-initial K     Full-grid start if not in the filename.
+  --T-grid-final K       Full-grid end if not in the filename.
+  --T-step K             Grid step if not in the filename.
+
+dI reliability (multi-T)
+  --dI-T-range T_LO T_HI | none
+                         Same policy as plot_csv_data.py: measured dI inside
+                         the window; MAD-cleaned average outside; 'none' →
+                         plot LIA dV only.
+
+Quantity / scaling
+  --quantity {G,dVdI,dV} Vertical axis (default: G). Forced to dV when
+                         --dI-T-range none.
+  --normalize            Plot G/Gn or (dV/dI)/Rn (dimensionless).  Rn from
+                         high-bias fit |I| > --rn-criterion · max|I|.
+  --rn-criterion FRAC    High-bias window for Rn (default: 0.5).
+  --x-scale S [S]        Multiply x before plotting (1 → V/A, 1e3 → mV/mA).
+  --y-scale S [S]        Multiply y before plotting (1 → S or Ω).
+  --offset DY            Vertical offset per T curve (waterfall).
+  --T-initial / --T-final
+                         Restrict which temperatures are drawn (colour map
+                         still uses the full data-set range).
+
+Plot window / output
+  --xlim ...             X window in scaled units.
+  --ylim ...             Y window in scaled units.
+  --labels L1 [L2 ...]   Legend labels for single-T overlays.
+  --use-full             Use full current range (default may clip).
+  --final                Publication mode: skip interactive window, write PDF.
+  -o, --output PATH      Output PDF (required with --final).
+  --no-show              Do not open an interactive window.
+
+Colormap / figure size
+----------------------
+Temperature curves are coloured with the turbo colormap (cold→warm without
+a white mid-tone that vanishes on a white background when saving from the
+interactive window).
+
+Default figure size is 12.0 × 8.5 cm (single-panel) / 12.0 × 10.0 cm
+(waterfall).  When you save from the interactive window, matplotlib uses
+the on-screen pixel size; for publication always prefer --final so the
+script writes at the intended physical size and 300 dpi.
+
+Interactive save note
+---------------------
+Saving from the interactive matplotlib window can produce small fonts /
+tight framing because the window size is independent of the intended
+publication figsize.  This is intrinsic to matplotlib’s GUI backends.
+Use --final --xlim --ylim -o out.pdf for consistent publication output.

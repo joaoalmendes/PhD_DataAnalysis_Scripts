@@ -169,7 +169,7 @@ def _parse_dI_T_range_arg(raw):
     )
 
 
-def _mad_clean_spectrum(y, window=21, mad_thresh=1.0):
+def _mad_clean_spectrum(y, window=11, mad_thresh=5.0):
     """
     Remove sharp magnitude spikes from a 1-D spectrum via rolling-median MAD.
 
@@ -700,10 +700,9 @@ def analyze_RT(data_source, bridge=1, area_correction=1.0,
         i.e. no correction, which is correct for bridge 1.
     split_branches : bool
         If True, the sweep is split into a 'cooldown' and a 'warmup'
-        branch using the index of the global temperature minimum.
-        This assumes a single cool-down + warm-up cycle (as in the
-        uploaded file); set to False for simpler sweeps or to skip
-        the splitting.
+        branch using robust local-slope detection (see
+        ``_label_RT_branches``).  Handles both cold→warm→cold and
+        warm→cold→warm cycles.  Set to False for unidirectional sweeps.
     dropna : bool
         Drop rows where resistance or temperature is missing
         (e.g. bridges that were not actually connected/measured).
@@ -774,12 +773,132 @@ def analyze_RT(data_source, bridge=1, area_correction=1.0,
     }
 
     if split_branches and len(T) > 0:
-        i_min = int(np.argmin(T))
-        branch = np.full(T.shape, "warmup", dtype=object)
-        branch[:i_min + 1] = "cooldown"
-        result["branch"] = branch
+        result["branch"] = _label_RT_branches(T)
 
     return result
+
+
+def _label_RT_branches(T, min_run=8, tol_frac=0.15):
+    """
+    Label each sample as 'cooldown' (T decreasing) or 'warmup' (T increasing).
+
+    Works for both cold→warm→cold (e.g. 2 K → 300 K → 2 K) and
+    warm→cold→warm (e.g. 300 K → 2 K → 300 K) cycles.
+
+    Strategy
+    --------
+    1. Build a robust local slope sign with plateau tolerance and a
+       rolling majority vote (``min_run``) so sensor noise / hold
+       plateaus do not create spurious flips.
+    2. Locate the primary *turnaround* index: the sample where the
+       smoothed direction changes and stays changed for at least
+       ``min_run`` consecutive steps.  That index splits the series
+       into two contiguous branches.
+    3. If no clear turnaround is found the whole series is labelled
+       with the dominant direction (single branch).
+
+    Parameters
+    ----------
+    T : array-like
+        Temperature time series (chronological).
+    min_run : int
+        Minimum consecutive points that must share a sign of dT before a
+        direction change is accepted (default 8).
+    tol_frac : float
+        Plateaus with |dT| smaller than ``tol_frac * median(|dT|)`` inherit
+        the current branch instead of flipping (default 0.15).
+
+    Returns
+    -------
+    branch : ndarray of str
+        'cooldown' or 'warmup' for every sample.
+    """
+    T = np.asarray(T, dtype=float)
+    n = len(T)
+    branch = np.full(n, "warmup", dtype=object)
+    if n < 3:
+        return branch
+
+    dT = np.diff(T)
+    abs_dT = np.abs(dT)
+    finite = abs_dT[np.isfinite(abs_dT) & (abs_dT > 0)]
+    med = float(np.median(finite)) if len(finite) else 0.0
+    tol = tol_frac * med if med > 0 else 0.0
+
+    # Sign of each step: +1 warming, -1 cooling, 0 plateau
+    signs = np.zeros(n - 1, dtype=int)
+    signs[dT > tol] = 1
+    signs[dT < -tol] = -1
+
+    # Propagate plateaus from nearest non-zero neighbour (forward then back)
+    last = 0
+    for i in range(len(signs)):
+        if signs[i] != 0:
+            last = signs[i]
+        elif last != 0:
+            signs[i] = last
+    last = 0
+    for i in range(len(signs) - 1, -1, -1):
+        if signs[i] != 0:
+            last = signs[i]
+        elif last != 0:
+            signs[i] = last
+
+    # Smooth direction with a majority vote over min_run samples
+    win = max(3, int(min_run))
+    half = win // 2
+    smooth = signs.copy()
+    for i in range(len(signs)):
+        lo = max(0, i - half)
+        hi = min(len(signs), i + half + 1)
+        seg = signs[lo:hi]
+        nz = seg[seg != 0]
+        if len(nz):
+            smooth[i] = 1 if np.sum(nz) > 0 else (-1 if np.sum(nz) < 0 else smooth[i])
+
+    # Find the primary turnaround: first index where the smoothed sign
+    # flips and the new sign persists for >= min_run consecutive steps.
+    # Prefer the flip closest to the global extremum of T (typical
+    # cool-down/warm-up apex), falling back to the first sustained flip.
+    turnaround = None
+    candidates = []
+    i = 0
+    while i < len(smooth) - 1:
+        if smooth[i] != 0 and smooth[i + 1] != 0 and smooth[i] != smooth[i + 1]:
+            new_sign = smooth[i + 1]
+            run = 1
+            j = i + 1
+            while j < len(smooth) and smooth[j] == new_sign:
+                run += 1
+                j += 1
+            if run >= win:
+                # point index after the last step of the old direction
+                candidates.append(i + 1)
+            i = j
+        else:
+            i += 1
+
+    if candidates:
+        # Prefer turnaround nearest the global T max or min (apex of loop)
+        T_ext_idx = int(np.nanargmax(T) if (np.nanmax(T) - T[0]) > (T[0] - np.nanmin(T))
+                        else np.nanargmin(T))
+        turnaround = min(candidates, key=lambda c: abs(c - T_ext_idx))
+
+    if turnaround is not None and 0 < turnaround < n:
+        # Two contiguous branches split at the turnaround index
+        s0 = smooth[max(0, turnaround - 1)]
+        if s0 == 0:
+            s0 = smooth[0] if smooth[0] != 0 else 1
+        s1 = -s0
+        branch[:turnaround] = "warmup" if s0 >= 0 else "cooldown"
+        branch[turnaround:] = "warmup" if s1 >= 0 else "cooldown"
+    else:
+        # Single dominant direction
+        for i in range(n - 1):
+            branch[i] = "warmup" if smooth[i] >= 0 else "cooldown"
+        branch[-1] = branch[-2] if n > 1 else "warmup"
+
+    return branch
 
 def _draw_RT(ax, T, R, dR, show_errorbars, color, marker, markersize,
              label, plot_points_line=False, **kwargs):
@@ -1076,6 +1195,26 @@ _IC_EFF_SPECS = [
 ]
 
 
+def _draw_rn_shading(axes, ic_params, plot_type="iv"):
+    """Shade the high-bias |I| window used for the R_N linear fit.
+
+    Window: |I| > rn_criterion · max|I|  (stored as rn_I_lo_A in ic_params).
+    Drawn only on iv / dvdI axes; light grey fill outside the SC/low-bias region.
+    """
+    if not ic_params or plot_type not in ("iv", "dvdI"):
+        return
+    I_lo = ic_params.get("rn_I_lo_A", np.nan)
+    if I_lo is None or not np.isfinite(I_lo) or I_lo <= 0:
+        return
+    x_lo = abs(float(I_lo)) * 1e3  # A → mA
+    for ax in axes:
+        ylim = ax.get_ylim()
+        ax.axvspan(-1e6, -x_lo, color="0.85", alpha=0.35, zorder=0,
+                   label=r"$R_n$ window" if ax is axes[0] else None)
+        ax.axvspan(+x_lo, +1e6, color="0.85", alpha=0.35, zorder=0)
+        ax.set_ylim(ylim)
+
+
 def _draw_ic_lines(axes, ic_params, show_ic_lines=False, show_ic_eff=False):
     """Draw Ic+/- (F/B) and effective Ic / Ir vertical lines on every axis in `axes`.
 
@@ -1121,7 +1260,7 @@ def plot_IV_dVdI(data, ax=None, plot_type="iv", show_branches=True, color="k",
     created_fig = ax is None
     if created_fig:
         if figsize is None:
-            figsize = (8.6, 6.0)
+            figsize = (12.0, 8.5)
         fig, ax = plt.subplots(figsize=(figsize[0]/2.54, figsize[1]/2.54))
 
     I_ma = np.asarray(data["I"], dtype=float) * 1e3
@@ -1206,6 +1345,7 @@ def plot_IV_dVdI(data, ax=None, plot_type="iv", show_branches=True, color="k",
         _plt(x, y, color, label)
 
     if ic_params is not None and plot_type in ("iv", "dvdI", "phase"):
+        _draw_rn_shading([ax], ic_params, plot_type=plot_type)
         _draw_ic_lines([ax], ic_params, show_ic_lines, show_ic_eff)
 
     ax.set_xlabel(xlabel)
@@ -1234,7 +1374,7 @@ def plot_IV_split_sweeps(data, plot_type="iv", ic_params=None,
     """
     set_paper_style()
     if figsize is None:
-        figsize = (8.6, 10.0)
+        figsize = (12.0, 12.0)
     fig, (ax_f, ax_b) = plt.subplots(
         2, 1, sharex=True,
         figsize=(figsize[0] / 2.54, figsize[1] / 2.54),
@@ -1302,6 +1442,7 @@ def plot_IV_split_sweeps(data, plot_type="iv", ic_params=None,
             ic_params = {}
 
     if plot_type in ("iv", "dvdI", "phase"):
+        _draw_rn_shading((ax_f, ax_b), ic_params, plot_type=plot_type)
         _draw_ic_lines((ax_f, ax_b), ic_params, show_ic_lines, show_ic_eff)
 
     # Single combined legend to the right of the whole figure
@@ -1323,7 +1464,7 @@ def plot_IV_split_sweeps(data, plot_type="iv", ic_params=None,
     return fig, (ax_f, ax_b)
 
 
-def plot_iv_diagnostics(data, base_name="", figsize=(8.6, 6.0),
+def plot_iv_diagnostics(data, base_name="", figsize=(12.0, 8.5),
                         split_sweeps=False, ic_params=None, show_ic_eff=False,
                         show_ic_lines=False, include_phase=False,
                         plot_points_line=False):
@@ -1394,17 +1535,24 @@ def _i_edges(I, I_lo=None, I_hi=None):
     return np.concatenate([[left], mid, [right]])
 
 
-def _dvdi_strips(datasets, to_x=None):
+def _dvdi_strips(datasets, to_x=None, branch=None):
     """Per-temperature (x_sorted, Z_sorted, T_set) strips for the 2D map.
 
     Z is dV/dI (Ω) by default, or the LIA dV voltage when the segment is in
     ``dV_only`` mode (no usable dI).
+
+    Parameters
+    ----------
+    branch : None | 'forward' | 'backward'
+        If set, only points belonging to that IV branch are included
+        (requires each dataset to carry a ``branch`` array).
 
     x is the current in mA (or ``to_x(I_mA)`` if given, e.g. current density).
     Returns (strips, list_of_Z_arrays, z_is_dV).
     """
     strips, all_Z = [], []
     n_dV_only = 0
+    n_used = 0
     for d in datasets:
         I = np.asarray(d["I"], dtype=float) * 1e3
         if d.get("dV_only"):
@@ -1414,6 +1562,10 @@ def _dvdi_strips(datasets, to_x=None):
             Z = np.asarray(d["dVdI"], dtype=float)
         Tset = float(d.get("T_setpoint", d.get("T_mean", np.nan)))
         m = np.isfinite(I) & np.isfinite(Z)
+        if branch is not None and "branch" in d:
+            br = np.asarray(d["branch"])
+            if br.size == len(I):
+                m = m & (br == branch)
         if np.count_nonzero(m) < 2 or not np.isfinite(Tset):
             continue
         x = I[m] if to_x is None else np.asarray(to_x(I[m]), dtype=float)
@@ -1421,7 +1573,8 @@ def _dvdi_strips(datasets, to_x=None):
         order = np.argsort(x)
         strips.append((x[order], Z[order], Tset))
         all_Z.append(Z[order])
-    z_is_dV = n_dV_only > 0 and n_dV_only == len(datasets)
+        n_used += 1
+    z_is_dV = n_dV_only > 0 and n_dV_only >= n_used and n_used > 0
     return strips, all_Z, z_is_dV
 
 
@@ -1443,11 +1596,17 @@ def _strip_height(datasets, T_step=None):
 
 def _save_dvdi_map(strips, all_Z, dT, Ts_valid, out_path,
                    x_label=r"Current (mA)", clim_pct=(2, 98), title=None,
-                   z_is_dV=False):
+                   z_is_dV=False, ic_points=None):
     """Draw the filled-strip intensity map (one strip per setpoint) and save it.
 
     Colour scale is dV/dI (Ω) by default, or the LIA dV voltage when
     ``z_is_dV`` is True (no usable dI / ``--dI-T-range none``).
+
+    Parameters
+    ----------
+    ic_points : list of (x, T) or None
+        Optional Ic markers overlaid on the map (e.g. from --map-I-points).
+        ``x`` must be in the same units as the map x-axis.
     """
     all_Z = np.concatenate(all_Z)
     z_name = "dV" if z_is_dV else "dV/dI"
@@ -1462,7 +1621,7 @@ def _save_dvdi_map(strips, all_Z, dT, Ts_valid, out_path,
           f"{vmin:.3g} – {vmax:.3g} {z_unit}")
 
     set_paper_style()
-    fig, ax = plt.subplots(figsize=(8.6 / 2.54, 6.0 / 2.54),
+    fig, ax = plt.subplots(figsize=(12.0 / 2.54, 8.5 / 2.54),
                            constrained_layout=True)
     cmap = plt.get_cmap("viridis")
     I_lo = float(min(np.min(x) for x, _, _ in strips))
@@ -1478,6 +1637,19 @@ def _save_dvdi_map(strips, all_Z, dT, Ts_valid, out_path,
             shading="flat", rasterized=True,
         )
     fig.colorbar(im, ax=ax, label=cbar_label)
+
+    # Optional Ic markers (from --map-I-points)
+    if ic_points:
+        xs, Ts = [], []
+        for xp, Tp in ic_points:
+            if np.isfinite(xp) and np.isfinite(Tp):
+                xs.append(float(xp))
+                Ts.append(float(Tp))
+        if xs:
+            ax.plot(xs, Ts, "o", color="w", ms=3.5, mew=0.6,
+                    markeredgecolor="k", zorder=5, label=r"$I_c$")
+            ax.legend(frameon=False, fontsize=7, loc="upper right")
+
     ax.set_xlabel(x_label)
     ax.set_ylabel("Temperature (K)")
     if title:
@@ -1509,7 +1681,72 @@ def _plot_iv_overlay(datasets, branch, title, path, figsize):
     plt.close(fig)
 
 
-def plot_multi_temp_iv(datasets, output_prefix="multi_temp", figsize=(8.6, 6.0)):
+def plot_VI_at_Ts(datasets, T_list, out_path, figsize=(12.0, 8.5),
+                  branch=None, cmap_name="turbo"):
+    """V(I) overlay for a discrete list of temperatures, coloured by T.
+
+    Each requested T is matched to the closest setpoint in ``datasets``.
+    Colour uses the full setpoint range of the loaded multi-T file so that
+    the same T always maps to the same colour across figures.
+    """
+    if not datasets or not T_list:
+        return
+    Ts_all = np.array([
+        float(d.get("T_setpoint", d.get("T_mean", np.nan)))
+        for d in datasets
+    ], dtype=float)
+    finite = np.isfinite(Ts_all)
+    if not np.any(finite):
+        print("  [plot-VI-Ts] no finite setpoints — skipped.")
+        return
+    T_min = float(np.nanmin(Ts_all[finite]))
+    T_max = float(np.nanmax(Ts_all[finite]))
+    try:
+        cmap = plt.colormaps[cmap_name]
+    except (AttributeError, KeyError):
+        cmap = plt.get_cmap(cmap_name)
+
+    def _color(T):
+        if T_max <= T_min:
+            return cmap(0.5)
+        return cmap((float(T) - T_min) / (T_max - T_min))
+
+    set_paper_style()
+    fig, ax = plt.subplots(figsize=(figsize[0] / 2.54, figsize[1] / 2.54),
+                           constrained_layout=True)
+    used = []
+    for T_req in T_list:
+        idx = int(np.nanargmin(np.abs(Ts_all - float(T_req))))
+        d = datasets[idx]
+        T_act = float(d.get("T_setpoint", d.get("T_mean", T_req)))
+        m = np.ones(len(d["I"]), dtype=bool)
+        if branch is not None and "branch" in d:
+            br = np.asarray(d["branch"])
+            if br.size == len(d["I"]):
+                m = br == branch
+        # drop first point of uni-directional loops (rack artefact)
+        if not d.get("is_bf", False) and np.count_nonzero(m) > 1:
+            m = m.copy()
+            first = np.where(m)[0]
+            if len(first):
+                m[first[0]] = False
+        I_ma = np.asarray(d["I"], dtype=float)[m] * 1e3
+        V_mv = np.asarray(d["V"], dtype=float)[m] * 1e3
+        ax.plot(I_ma, V_mv, "-", color=_color(T_act), lw=0.9,
+                label=f"{T_act:.2g} K")
+        used.append(T_act)
+
+    ax.set_xlabel("Current (mA)")
+    ax.set_ylabel("Voltage (mV)")
+    ax.legend(frameon=False, fontsize=7, title="T",
+              loc="center left", bbox_to_anchor=(1.02, 0.5))
+    ax.tick_params(direction="in", top=True, right=True, labelsize=8)
+    fig.savefig(out_path, dpi=300)
+    plt.close(fig)
+    print(f"Saved: {out_path}  (T = {', '.join(f'{t:.3g}' for t in used)} K)")
+
+
+def plot_multi_temp_iv(datasets, output_prefix="multi_temp", figsize=(12.0, 8.5)):
     """I(V) overlay(s) and 2D dV/dI map for several temperatures (figsize in cm)."""
     set_paper_style()
     is_bf = datasets[0].get('is_bf', False) if datasets else False
@@ -1541,6 +1778,9 @@ def plot_2d_dvdi_map_from_single_file(
         T_step=None, T_initial=None, T_final=None,
         points_per_sweep=DEFAULT_POINTS_PER_SWEEP, phase_channel=None,
         map_J=False, area_um2=None, iv_bf=False, dI_T_range=None,
+        split_sweeps=False, do_map=True,
+        map_IcRn=False, ic_points_by_T=None, params_by_T=None,
+        datasets=None,
         ):
     """2D dV/dI intensity map from a multi-T rack IV file.
 
@@ -1549,51 +1789,228 @@ def plot_2d_dvdi_map_from_single_file(
     (no averaging / binning of dV/dI).  Each setpoint ``T_k`` is drawn as a
     filled strip spanning ``[T_k - ΔT/2, T_k + ΔT/2]``.
 
+    When ``split_sweeps`` is True and the data are bidirectional
+    (``--IV-BF``), two maps are written: one for the forward sweep and
+    one for the backward sweep, instead of a single overlayed map.
+
+    When ``do_map`` is False the file is still segmented (datasets are
+    returned for per-T analysis) but no map PDF is written.
+
+    ``map_IcRn``: additionally write a map with x = I · R_n (mV).
+    ``ic_points_by_T``: dict T → Ic (mA) for ``--map-I-points`` markers.
+    ``params_by_T``: dict T → params dict (provides R_n for IcRn maps).
+
     Returns the list of per-temperature datasets (so that the per-T analysis
     can reuse them instead of segmenting the file a second time), or None if
     nothing could be plotted.
     """
-    print("Loading multi-T file (grid segmentation, all points)...")
-    datasets = segment_multi_t_iv(
-        filepath, channel_dV=channel_dV, channel_dI=channel_dI,
-        T_max=T_max, T_step=T_step, T_initial=T_initial, T_final=T_final,
-        points_per_sweep=points_per_sweep, phase_channel=phase_channel,
-        di_sense_R=di_sense_R, min_points=3, iv_bf=iv_bf,
-        dI_T_range=dI_T_range,
-    )
+    if datasets is None:
+        print("Loading multi-T file (grid segmentation, all points)...")
+        datasets = segment_multi_t_iv(
+            filepath, channel_dV=channel_dV, channel_dI=channel_dI,
+            T_max=T_max, T_step=T_step, T_initial=T_initial, T_final=T_final,
+            points_per_sweep=points_per_sweep, phase_channel=phase_channel,
+            di_sense_R=di_sense_R, min_points=3, iv_bf=iv_bf,
+            dI_T_range=dI_T_range,
+        )
     if not datasets:
         print("  No temperature segments — map not produced.")
         return None
 
-    dT, Ts_valid = _strip_height(datasets, T_step)
-
-    # Optional: current density J (kA/cm²) instead of I (mA)
-    # Jc [kA/cm²] = I[mA] / (area_um² * 1e-2)
-    to_x, x_label = None, r"Current (mA)"
-    if map_J:
-        if area_um2 is None or not np.isfinite(area_um2) or area_um2 <= 0:
-            raise ValueError(
-                "--map-J requires a positive --area (µm²) to convert I → J."
-            )
-        to_x = lambda I_mA: 100 * (I_mA / float(area_um2))
-        x_label = r"Current density (kA/cm$^2$)"
-
-    strips, all_Z, z_is_dV = _dvdi_strips(datasets, to_x)
-    if not strips:
-        print("  No finite map points — map not produced.")
+    if not do_map and not map_IcRn:
+        print("  [--map-I/--map-IcRn not set] skipping 2D intensity map.")
         return datasets
-    if z_is_dV:
-        print("  [map] dV-only mode (no usable dI) — colour scale is LIA dV.")
-    else:
-        print(f"  dI sense R = {float(di_sense_R) if di_sense_R else 1e3:g} Ω  "
-              f"(dV/dI in Ω)")
 
+    dT, Ts_valid = _strip_height(datasets, T_step)
     base = os.path.splitext(os.path.basename(filepath))[0]
-    out = (f"{base}_dV_map" if z_is_dV else f"{base}_dVdI_map")
-    out = out + ("_J" if map_J else "") + ".pdf"
-    _save_dvdi_map(strips, all_Z, dT, Ts_valid, out,
-                   x_label=x_label, clim_pct=clim_pct, z_is_dV=z_is_dV)
-    print(f"Saved: {out}")
+    z_tag = None  # set after first strip build
+
+    # Detect whether bidirectional branches are present
+    has_bf = False
+    if iv_bf or split_sweeps:
+        for d in datasets:
+            br = d.get("branch")
+            if br is not None:
+                br = np.asarray(br)
+                if np.any(br == "forward") and np.any(br == "backward"):
+                    has_bf = True
+                    break
+
+    def _ic_pts_for(to_x_fn, x_is_mA=True):
+        """Build (x, T) list from ic_points_by_T for the current x-axis."""
+        if not ic_points_by_T:
+            return None
+        pts = []
+        for T_key, Ic_mA in ic_points_by_T.items():
+            if not np.isfinite(Ic_mA):
+                continue
+            x = float(Ic_mA)
+            if to_x_fn is not None:
+                x = float(to_x_fn(np.array([Ic_mA]))[0])
+            elif not x_is_mA:
+                # should not happen without to_x_fn
+                pass
+            pts.append((x, float(T_key)))
+        return pts or None
+
+    def _write_one(branch_filter, suffix, to_x, x_label, tag_extra=""):
+        nonlocal z_tag
+        strips, all_Z, z_is_dV = _dvdi_strips(
+            datasets, to_x, branch=branch_filter)
+        if not strips:
+            print(f"  No finite map points for branch={branch_filter!r} "
+                  f"— map not produced.")
+            return
+        if z_tag is None:
+            z_tag = "dV" if z_is_dV else "dVdI"
+            if z_is_dV:
+                print("  [map] dV-only mode (no usable dI) — colour scale is LIA dV.")
+            else:
+                print(f"  dI sense R = "
+                      f"{float(di_sense_R) if di_sense_R else 1e3:g} Ω  "
+                      f"(dV/dI in Ω)")
+        out = f"{base}_{z_tag}_map"
+        if tag_extra:
+            out += tag_extra
+        if suffix:
+            out += suffix
+        out += ".pdf"
+        title = None
+        if branch_filter is not None:
+            title = f"{branch_filter.capitalize()} sweep"
+        ic_pts = _ic_pts_for(to_x, x_is_mA=(to_x is None))
+        _save_dvdi_map(strips, all_Z, dT, Ts_valid, out,
+                       x_label=x_label, clim_pct=clim_pct, z_is_dV=z_is_dV,
+                       title=title, ic_points=ic_pts)
+        print(f"Saved: {out}")
+
+    def _run_axis(to_x, x_label, tag_extra=""):
+        if split_sweeps and has_bf:
+            print(f"  [split-sweeps] writing separate F/B maps"
+                  f"{' (' + tag_extra.strip('_') + ')' if tag_extra else ''}.")
+            _write_one("forward", "_F", to_x, x_label, tag_extra)
+            _write_one("backward", "_B", to_x, x_label, tag_extra)
+        else:
+            if split_sweeps and not has_bf:
+                print("  [split-sweeps] skipped for map — no backward branch.")
+            _write_one(None, "", to_x, x_label, tag_extra)
+
+    # --- standard I or J map ---
+    if do_map:
+        to_x, x_label, tag = None, r"Current (mA)", ""
+        if map_J:
+            if area_um2 is None or not np.isfinite(area_um2) or area_um2 <= 0:
+                raise ValueError(
+                    "--map-J requires a positive --area (µm²) to convert I → J."
+                )
+            to_x = lambda I_mA: I_mA / (float(area_um2) * 1e-2)
+            x_label = r"Current density (kA/cm$^2$)"
+            tag = "_J"
+        _run_axis(to_x, x_label, tag)
+
+    # --- IcRn map: x = I[mA] * Rn[mOhm] * 1e-3 = I·Rn in mV ---
+    if map_IcRn:
+        # Build per-setpoint Rn lookup (mOhm)
+        rn_by_T = {}
+        if params_by_T:
+            for Tk, p in params_by_T.items():
+                rn = (p or {}).get("Rn_mean_mOhm", np.nan)
+                if np.isfinite(rn) and rn > 0:
+                    rn_by_T[float(Tk)] = float(rn)
+        # Fallback: fit Rn on each dataset if params missing
+        if not rn_by_T:
+            for d in datasets:
+                Tk = float(d.get("T_setpoint", d.get("T_mean", np.nan)))
+                if not np.isfinite(Tk):
+                    continue
+                I = np.asarray(d["I"], dtype=float)
+                V = np.asarray(d["V"], dtype=float)
+                I_max = float(np.nanmax(np.abs(I))) if len(I) else 0.0
+                if I_max <= 0:
+                    continue
+                hb = np.abs(I) > 0.5 * I_max
+                if np.count_nonzero(hb) < 3:
+                    continue
+                try:
+                    slope, _, _, _, _ = linregress(I[hb], V[hb])
+                    rn_mOhm = float(slope) * 1000.0
+                    if np.isfinite(rn_mOhm) and rn_mOhm > 0:
+                        rn_by_T[Tk] = rn_mOhm
+                except Exception:
+                    continue
+        if not rn_by_T:
+            print("  [map-IcRn] no usable Rn — map skipped.")
+        else:
+            # Median Rn as a global scale when a setpoint has no Rn
+            rn_med = float(np.median(list(rn_by_T.values())))
+
+            def _to_IcRn(I_mA, Tset=None):
+                # Called per-strip via a closure that captures T — see below
+                return I_mA  # placeholder; real transform done strip-wise
+
+            # Custom strip build: x = I_mA * Rn_mOhm * 1e-3  → mV
+            def _strips_IcRn(branch_filter):
+                strips, all_Z = [], []
+                n_dV_only = 0
+                n_used = 0
+                for d in datasets:
+                    Tk = float(d.get("T_setpoint", d.get("T_mean", np.nan)))
+                    rn = rn_by_T.get(Tk, rn_med)
+                    I = np.asarray(d["I"], dtype=float) * 1e3  # mA
+                    if d.get("dV_only"):
+                        Z = np.asarray(d["dV"], dtype=float)
+                        n_dV_only += 1
+                    else:
+                        Z = np.asarray(d["dVdI"], dtype=float)
+                    m = np.isfinite(I) & np.isfinite(Z)
+                    if branch_filter is not None and "branch" in d:
+                        br = np.asarray(d["branch"])
+                        if br.size == len(I):
+                            m = m & (br == branch_filter)
+                    if np.count_nonzero(m) < 2 or not np.isfinite(Tk):
+                        continue
+                    x = I[m] * rn * 1e-3  # mA * mOhm * 1e-3 = mV
+                    Z = Z[m]
+                    order = np.argsort(x)
+                    strips.append((x[order], Z[order], Tk))
+                    all_Z.append(Z[order])
+                    n_used += 1
+                z_is_dV = n_dV_only > 0 and n_dV_only >= n_used and n_used > 0
+                return strips, all_Z, z_is_dV
+
+            def _write_IcRn(branch_filter, suffix):
+                strips, all_Z, z_is_dV = _strips_IcRn(branch_filter)
+                if not strips:
+                    print(f"  [map-IcRn] no points for branch={branch_filter!r}")
+                    return
+                out = f"{base}_{'dV' if z_is_dV else 'dVdI'}_map_IcRn"
+                if suffix:
+                    out += suffix
+                out += ".pdf"
+                # Ic points in IcRn units
+                ic_pts = None
+                if ic_points_by_T:
+                    ic_pts = []
+                    for Tk, Ic_mA in ic_points_by_T.items():
+                        if not np.isfinite(Ic_mA):
+                            continue
+                        rn = rn_by_T.get(float(Tk), rn_med)
+                        ic_pts.append((float(Ic_mA) * rn * 1e-3, float(Tk)))
+                title = ("IcRn map" if branch_filter is None
+                         else f"IcRn map ({branch_filter})")
+                _save_dvdi_map(
+                    strips, all_Z, dT, Ts_valid, out,
+                    x_label=r"$I R_n$ (mV)", clim_pct=clim_pct,
+                    z_is_dV=z_is_dV, title=title, ic_points=ic_pts,
+                )
+                print(f"Saved: {out}")
+
+            if split_sweeps and has_bf:
+                _write_IcRn("forward", "_F")
+                _write_IcRn("backward", "_B")
+            else:
+                _write_IcRn(None, "")
+
     return datasets
 
 
@@ -1901,9 +2318,9 @@ def compute_iv_parameters(data, area_um2=1.0, rn_criterion=0.5, ic_span=10,
                          figsize=None, ic_I_min=None, ic_I_max=None,
                          rn_override_mOhm=None, rn_from_T_K=None,
                          advanced_outdir=None, advanced_quiet=False,
-                         ic_rho_frac=0.03, rho_k_noise=5.0, rho_smooth=5,
-                         rho_persist=3, rho_imin_frac=0.01,
-                         pre_jump_offset=3, use_jump_ic=True):
+                         ic_rho_frac=0.03, rho_k_noise=3.0, rho_smooth=5,
+                         rho_persist=3, rho_imin_frac=0.02,
+                         pre_jump_offset=0, use_jump_ic=True):
     """Compute Ic, Jc, R_N, Jc*R_N from I(V) data.
  
     Parameters
@@ -1967,6 +2384,16 @@ def compute_iv_parameters(data, area_um2=1.0, rn_criterion=0.5, ic_span=10,
         slope, _, _, _, _ = linregress(I_seg[high_bias], V_seg[high_bias])
         return slope
  
+    I_abs_all = np.abs(I)
+    I_max_A = float(np.nanmax(I_abs_all)) if np.any(np.isfinite(I_abs_all)) else np.nan
+    results['rn_criterion'] = float(rn_criterion)
+    results['I_max_A'] = I_max_A
+    # High-bias window used for Rn: |I| > rn_criterion · max|I|
+    results['rn_I_lo_A'] = (
+        float(rn_criterion) * I_max_A
+        if np.isfinite(I_max_A) and I_max_A > 0 else np.nan
+    )
+
     if rn_override_mOhm is not None and np.isfinite(rn_override_mOhm):
         results['Rn+_mOhm'] = np.nan
         results['Rn-_mOhm'] = np.nan
@@ -2001,7 +2428,7 @@ def compute_iv_parameters(data, area_um2=1.0, rn_criterion=0.5, ic_span=10,
  
     def find_ic_in_direction(I_seg, signal_seg, direction_sign=1, span=10,
                                outlier_threshold=5.0, diff_threshold=0.001,
-                               pre_jump_offset=3):
+                               pre_jump_offset=0):
         """Locate Ic via a peak-weighted jump score in the signal.
  
         For each sliding window on the chosen polarity:
@@ -2152,7 +2579,7 @@ def compute_iv_parameters(data, area_um2=1.0, rn_criterion=0.5, ic_span=10,
  
     def _resolve_ic(I_win, sig_win, I_full, V_full,
                      direction_sign, span, out_thr, d_thr,
-                     pre_jump_offset=3, force_rho=False):
+                     pre_jump_offset=0, force_rho=False):
         """Jump-based Ic inside the ic_I_min/max window; fallback = rho criterion
         on the *full* (unrestricted) data.
  
@@ -5328,7 +5755,7 @@ def _add_RT_parser(subparsers):
         "--figsize",
         nargs=2,
         type=float,
-        default=(8.6, 6.0),
+        default=(12.0, 8.5),
         metavar=("WIDTH_CM", "HEIGHT_CM"),
         help="Figure size in cm (default: 8.6 6.0)",
     )
@@ -6100,7 +6527,7 @@ def _write_params_block(fh, params, advanced):
 def run_per_T_iv_from_multi_t_file(filepath, channel_dV="R2", channel_dI="X1",
                                    T_max=None, T_step=None, T_initial=None,
                                    T_final=None, min_points=30,
-                                   out_root="singles", figsize=(8.6, 6.0),
+                                   out_root="singles", figsize=(12.0, 8.5),
                                    do_analyze=True, area_um2=1.0,
                                    rn_criterion=0.5, ic_span=10,
                                    outlier_thresh=5.0, diff_threshold=0.001,
@@ -6109,11 +6536,11 @@ def run_per_T_iv_from_multi_t_file(filepath, channel_dV="R2", channel_dI="X1",
                                    tc_for_rn=None, include_phase=False,
                                    phase_channel=None, di_sense_R=1e3,
                                    points_per_sweep=DEFAULT_POINTS_PER_SWEEP, plot_points_line=False,
-                                   show_ic_lines=False,
+                                   show_ic_lines=True,
                                    ic_rho_frac=0.03, datasets=None,
                                    label_key="T_label", label_suffix="K",
                                    extra_log=None, iv_bf=False,
-                                   ic_dvdi_ranges=None, pre_jump_offset=3,
+                                   ic_dvdi_ranges=None, pre_jump_offset=0,
                                    range_axis="T", dI_T_range=None):
     """Per-temperature IV diagnostics + parameter logs under ``singles/``.
 
@@ -6221,10 +6648,16 @@ def run_per_T_iv_from_multi_t_file(filepath, channel_dV="R2", channel_dI="X1",
             )
             all_params.append(params)
 
-        # Plotting: jump-range → Ic lines (red/black); else → Ic_eff lines
+        # Plotting: jump-range → jump Ic lines only; else → Ic_eff lines.
+        # show_ic_lines=False means --no-ic-lines → suppress both families.
+        # Ic_eff is always computed and stored in the log for comparison.
         _def = (params or {}).get("Ic_definition", "rho_eff")
-        _show_lines = show_ic_lines or (_def == "jump_dvdi")
-        _show_eff = show_ic_eff or (_def == "rho_eff")
+        if show_ic_lines:
+            _show_lines = (_def == "jump_dvdi")
+            _show_eff = (_def == "rho_eff")
+        else:
+            _show_lines = False
+            _show_eff = False
         plot_iv_diagnostics(
             data, base_name=base_name, figsize=figsize,
             split_sweeps=split_sweeps, ic_params=params or None,
@@ -6631,7 +7064,7 @@ def _write_H_log_block(fh, d):
 
 
 def plot_Fraunhofer_dvdi_map(datasets, output, BF=False, full_I=False,
-                             figsize=(8.6, 6.0), clim_pct=(2, 98),
+                             figsize=(12.0, 8.5), clim_pct=(2, 98),
                              params_list=None, show_ic_eff=False,
                              H_step=None, I_range_A=None, Rn_Ohm=None):
     """Intensity map: x = mu0 H (mT), y = current (or I·Rn), colour = dV/dI.
@@ -6970,12 +7403,12 @@ def _run_multi_h_file(args):
             di_sense_R=getattr(args, "di_sense_R", 1e3),
             points_per_sweep=pps,
             plot_points_line=getattr(args, "plot_points_line", False),
-            show_ic_lines=getattr(args, "ic_lines", False),
+            show_ic_lines=not getattr(args, "no_ic_lines", False),
             ic_rho_frac=getattr(args, "ic_rho_frac", 0.03),
             datasets=datasets, label_key="H_label", label_suffix="",
             extra_log=_write_H_log_block, iv_bf=iv_bf,
             ic_dvdi_ranges=_parse_ic_dvdi_ranges(getattr(args, "ic_dvdi_range", None)),
-            pre_jump_offset=getattr(args, "ic_pre_jump_offset", 3),
+            pre_jump_offset=getattr(args, "ic_pre_jump_offset", 0),
             range_axis="H",
         )
 
@@ -7023,9 +7456,9 @@ def _add_IV_dVdI_parser(subparsers):
                          "If the flag is omitted, measured dI is used at every T.")
     p.add_argument("--errorbars", action="store_true")
     p.add_argument("-o", "--output", default="IV_plot.pdf")
-    p.add_argument("--figsize", nargs=2, type=float, default=(8.6, 6.0),
+    p.add_argument("--figsize", nargs=2, type=float, default=(12.0, 8.5),
                     metavar=("WIDTH_CM", "HEIGHT_CM"),
-                    help="Figure size in cm (default: 8.6 6.0)")
+                    help="Figure size in cm (default: 12.0 8.5)")
     p.add_argument("--source", choices=["rack"], default="rack")
     p.add_argument('--area', type=float, default=1.0, 
                        help="Cross-section area in um² for Jc calculation (default=1.0)")
@@ -7044,8 +7477,10 @@ def _add_IV_dVdI_parser(subparsers):
     p.add_argument('--split-sweeps', action='store_true',
                    help="For bidirectional I(V): also save 2-row figures "
                         "(forward top, backward bottom) with Ic+/- guide lines.")
-    p.add_argument('--ic-lines', action='store_true',
-                   help="Draw vertical lines for Ic+/− F and B on I(V)/dV/dI/phase plots.")
+    p.add_argument('--no-ic-lines', action='store_true',
+                   help="Do NOT draw vertical Ic+/− (or Ic_eff/Ir_eff) guide "
+                        "lines on single-T V(I) and dV/dI(I) plots.  By default "
+                        "the lines for the active Ic definition are drawn.")
     p.add_argument('--ic-dvdi-range', nargs='+', type=float, default=None,
                    metavar='LO HI',
                    help="Use the dV/dI jump method for Ic inside the given "
@@ -7054,12 +7489,14 @@ def _add_IV_dVdI_parser(subparsers):
                         "--ic-dvdi-range 1 10 20 25 means [1,10] U [20,25]. "
                         "Outside those ranges (and when omitted) Ic_eff "
                         "(rho criterion) is the primary critical current. "
-                        "Ic_eff is always computed and stored. "
+                        "Ic_eff is always computed and stored in the log. "
+                        "On single-T plots inside a jump-method window only "
+                        "the jump Ic/Ir lines are drawn (not Ic_eff). "
                         "A search window via --ic-I-min / --ic-I-max is "
                         "strongly advised when the jump method is used.")
-    p.add_argument('--ic-pre-jump-offset', type=int, default=3, metavar='N',
+    p.add_argument('--ic-pre-jump-offset', type=int, default=0, metavar='N',
                    help="Points to step back from the detected dV/dI jump "
-                        "so Ic is taken still in the SC state (default: 3).")
+                        "so Ic is taken still in the SC state (default: 0).")
     p.add_argument('--phase', action='store_true',
                    help="Also plot lock-in phase vs current (default column "
                         "theta2; override with --phase-channel).")
@@ -7083,9 +7520,26 @@ def _add_IV_dVdI_parser(subparsers):
                    help="Effective-Ic criterion (also fallback of the jump detector): "
                         "first |I| where V/(I·Rn) > FRAC (noise-aware, persistent). "
                         "Default: 0.03.")
+    p.add_argument('--map-I', action='store_true',
+                   help="Compute and save the 2D dV/dI(T, I) intensity map "
+                        "from a --multi-t-file.  Without this flag the map "
+                        "is skipped (segmentation still runs when "
+                        "--per-T-analysis is requested).")
     p.add_argument('--map-J', action='store_true',
                    help="2D dV/dI map vs current density J (kA/cm²) instead of I; "
-                        "needs --area (µm²).")
+                        "needs --area (µm²). Implies map generation.")
+    p.add_argument('--map-IcRn', action='store_true',
+                   help="Also write a 2D intensity map with x-axis = I·Rn (mV) "
+                        "instead of I (mA).  Rn is taken from per-T analysis "
+                        "(or a high-bias fit per strip).  Implies analysis.")
+    p.add_argument('--map-I-points', action='store_true',
+                   help="Overlay Ic markers on the 2D map(s) at each setpoint. "
+                        "Requires per-T Ic (runs analysis if not already).")
+    p.add_argument('--plot-VI-Ts', type=float, nargs='+', default=None,
+                   metavar='T',
+                   help="Overlay V(I) for the listed temperatures (K), coloured "
+                        "by T on the turbo scale of the full multi-T range. "
+                        "Each value is matched to the closest setpoint.")
     p.add_argument('--advanced', action='store_true', 
                        help="Perform advanced analysis (diode efficiency, Stewart-McCumber, gap, etc.)")
     p.add_argument('--plot-didv', action='store_true', help="Plot dI/dV and find Riedel peaks")
@@ -7833,7 +8287,7 @@ def _run_IV_dVdI(args):
             need_ic = (
                 getattr(args, 'analyze', False)
                 or getattr(args, 'split_sweeps', False)
-                or getattr(args, 'ic_lines', False)
+                or not getattr(args, 'no_ic_lines', False)
                 or getattr(args, 'ic_dvdi_range', None) is not None
             )
             if need_ic:
@@ -7871,17 +8325,18 @@ def _run_IV_dVdI(args):
                     advanced_outdir=".",
                     advanced_quiet=False,
                     ic_rho_frac=getattr(args, 'ic_rho_frac', 0.03),
-                    pre_jump_offset=getattr(args, 'ic_pre_jump_offset', 3),
+                    pre_jump_offset=getattr(args, 'ic_pre_jump_offset', 0),
                     use_jump_ic=_use_jump,
                 )
 
             _def = (params or {}).get('Ic_definition', 'rho_eff')
+            _allow = not getattr(args, 'no_ic_lines', False)
             plot_iv_diagnostics(
                 data, base_name=f"{base}", figsize=args.figsize,
                 split_sweeps=getattr(args, 'split_sweeps', False),
                 ic_params=params,
-                show_ic_eff=True if _def == 'rho_eff' else getattr(args, 'ic_lines', False),
-                show_ic_lines=True if _def == 'jump_dvdi' else getattr(args, 'ic_lines', False),
+                show_ic_eff=(_allow and _def == 'rho_eff'),
+                show_ic_lines=(_allow and _def == 'jump_dvdi'),
                 include_phase=getattr(args, 'phase', False),
                 plot_points_line=getattr(args, 'plot_points_line', False),
             )
@@ -7900,9 +8355,25 @@ def _run_IV_dVdI(args):
     elif getattr(args, 'multi_t_file', None):
         filepath = args.multi_t_file
         T_max = getattr(args, 'T_max', None)
-        print(f"Running 2D dV/dI map from single multi-T file: {filepath}")
+        want_map_IcRn = bool(getattr(args, 'map_IcRn', False))
+        want_ic_pts = bool(getattr(args, 'map_I_points', False))
+        # --map-I-points implies a map so markers have somewhere to land
+        want_map_I = bool(
+            getattr(args, 'map_I', False)
+            or getattr(args, 'map_J', False)
+            or want_ic_pts
+        )
+        want_VI_Ts = getattr(args, 'plot_VI_Ts', None)
+        want_per_T = bool(getattr(args, 'per_T_analysis', False))
+        # Ic markers / IcRn map need per-T params
+        need_params = want_per_T or want_ic_pts or want_map_IcRn
+
+        print(f"Loading multi-T file: {filepath}")
         if T_max is not None:
             print(f"  T_max = {T_max} K")
+
+        # 1) Segment only (maps written after optional analysis so Ic points
+        #    and Rn are available).
         map_datasets = plot_2d_dvdi_map_from_single_file(
             filepath,
             channel_dV=args.channel_dV,
@@ -7918,10 +8389,15 @@ def _run_IV_dVdI(args):
             area_um2=getattr(args, 'area', None),
             iv_bf=getattr(args, 'IV_BF', False),
             dI_T_range=getattr(args, 'dI_T_range', None),
+            split_sweeps=getattr(args, 'split_sweeps', False),
+            do_map=False,
+            map_IcRn=False,
         )
-        if getattr(args, 'per_T_analysis', False):
+
+        params_list = []
+        if need_params and map_datasets:
             print("Running per-temperature single IV analysis...")
-            run_per_T_iv_from_multi_t_file(
+            params_list = run_per_T_iv_from_multi_t_file(
                 filepath,
                 channel_dV=args.channel_dV,
                 channel_dI=args.channel_dI,
@@ -7932,7 +8408,7 @@ def _run_IV_dVdI(args):
                 min_points=getattr(args, 'min_points', 30),
                 out_root=getattr(args, 'singles_dir', 'singles'),
                 figsize=tuple(args.figsize),
-                do_analyze=True,  # always log parameters for per-T mode
+                do_analyze=True,
                 area_um2=args.area,
                 rn_criterion=args.rn_criterion,
                 ic_span=args.ic_span,
@@ -7950,13 +8426,69 @@ def _run_IV_dVdI(args):
                 di_sense_R=getattr(args, 'di_sense_R', 1e3),
                 points_per_sweep=getattr(args, 'points_per_sweep', DEFAULT_POINTS_PER_SWEEP),
                 plot_points_line=getattr(args, 'plot_points_line', False),
-                show_ic_lines=getattr(args, 'ic_lines', False),
+                show_ic_lines=not getattr(args, 'no_ic_lines', False),
                 ic_rho_frac=getattr(args, 'ic_rho_frac', 0.03),
                 datasets=map_datasets,
                 iv_bf=getattr(args, 'IV_BF', False),
                 ic_dvdi_ranges=_parse_ic_dvdi_ranges(getattr(args, 'ic_dvdi_range', None)),
-                pre_jump_offset=getattr(args, 'ic_pre_jump_offset', 3),
+                pre_jump_offset=getattr(args, 'ic_pre_jump_offset', 0),
                 range_axis="T",
+            ) or []
+
+        # Build T → Ic (mA) and T → params lookups from analysis results
+        ic_points_by_T = {}
+        params_by_T = {}
+        for p in params_list:
+            if not p:
+                continue
+            Tk = p.get("T_K", np.nan)
+            if not np.isfinite(Tk):
+                continue
+            params_by_T[float(Tk)] = p
+            # Prefer primary Ic definition; fall back to effective
+            defn = p.get("Ic_definition", "rho_eff")
+            if defn == "jump_dvdi":
+                Ic = p.get("Ic+_f_mA", np.nan)
+            else:
+                Ic = p.get("Ic_eff+_f_mA", np.nan)
+            if not np.isfinite(Ic):
+                Ic = p.get("Ic_eff+_f_mA", p.get("Ic+_f_mA", np.nan))
+            if np.isfinite(Ic):
+                ic_points_by_T[float(Tk)] = float(Ic)
+
+        # 2) Write maps now that params (if any) are available
+        if (want_map_I or want_map_IcRn) and map_datasets:
+            print("Writing 2D intensity map(s)...")
+            plot_2d_dvdi_map_from_single_file(
+                filepath,
+                channel_dV=args.channel_dV,
+                channel_dI=args.channel_dI,
+                T_max=T_max,
+                di_sense_R=getattr(args, 'di_sense_R', 1e3),
+                T_step=getattr(args, 'T_step', None) or getattr(args, 'T_round', None),
+                T_initial=getattr(args, 'T_initial', None),
+                T_final=getattr(args, 'T_final', None),
+                points_per_sweep=getattr(args, 'points_per_sweep', DEFAULT_POINTS_PER_SWEEP),
+                phase_channel=getattr(args, 'phase_channel', None),
+                map_J=getattr(args, 'map_J', False),
+                area_um2=getattr(args, 'area', None),
+                iv_bf=getattr(args, 'IV_BF', False),
+                dI_T_range=getattr(args, 'dI_T_range', None),
+                split_sweeps=getattr(args, 'split_sweeps', False),
+                do_map=want_map_I,
+                map_IcRn=want_map_IcRn,
+                ic_points_by_T=(ic_points_by_T if want_ic_pts else None),
+                params_by_T=params_by_T if params_by_T else None,
+                datasets=map_datasets,
+            )
+
+        # 3) Discrete-T V(I) overlays
+        if want_VI_Ts and map_datasets:
+            base = os.path.splitext(os.path.basename(filepath))[0]
+            out = f"{base}_VI_Ts.pdf"
+            plot_VI_at_Ts(
+                map_datasets, want_VI_Ts, out,
+                figsize=tuple(args.figsize),
             )
         return
     raise ValueError(

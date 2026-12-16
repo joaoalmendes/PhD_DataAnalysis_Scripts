@@ -79,13 +79,16 @@ Usage examples
     python Ic_T_fit.py --from-csv Ic_T_data.csv --model ab --Tc 7.2
     python Ic_T_fit.py --icrn --model d-wave --fit-eta
     python Ic_T_fit.py --normalize --Tc 7.2 --fit-eta
+    python Ic_T_fit.py --model d-wave --piecewise --Tc 7.5 \\
+        --fix-eta 1 --fix-dCel 0.95 --bootstrap 1000
 
 Output
 ------
     - Ic_T_fit.pdf   (or --out path)
     - CSV of collected points
-    - summary on stdout (Rn, per-segment Delta0, Tc, eta, dCel, Tm, k,
-      linear intercept I(0), and R^2)
+    - Ic_T_fit.log          (console mirror)
+    - Ic_T_fit_results.log  (structured: fixed/free params, R^2, residual
+      RMS, cond(pcov), correlation matrix, bootstrap percentiles)
 """
 
 import argparse
@@ -592,13 +595,16 @@ def ic0_from_model(popt, Rn_Ohm):
 # Fitting
 # ----------------------------------------------------------------------
 def fit_ic_vs_T(T, Ic, Rn_Ohm, model="ab", Tc_guess=None, fit_eta=False,
-                fit_y0=False, piecewise=False, Tm_initial=None):
+                fit_y0=False, piecewise=False, Tm_initial=None,
+                fix_eta=None, fix_dCel=None, fix_k=None):
     """Fit Ic(T) for the chosen model.
 
     model : 'ab' | 'd-wave'
-    piecewise : single-Heaviside Eq. (7); Tc fixed; free: Delta0, eta,
-                dCel, Tm, k.
+    piecewise : single-Heaviside Eq. (7); Tc fixed; free by default:
+                Delta0, eta, dCel, Tm, k.
     Tm_initial : optional initial guess for Tm (K) when piecewise.
+    fix_eta / fix_dCel / fix_k : if not None, hold that parameter fixed
+                at the given value (reduces degeneracy for piecewise fits).
 
     Returns
         popt, pcov, free_names, r_squared
@@ -622,17 +628,19 @@ def fit_ic_vs_T(T, Ic, Rn_Ohm, model="ab", Tc_guess=None, fit_eta=False,
     # weak-coupling Delta0 estimates (meV)
     if model == "d-wave":
         Delta0_guess = (4.28 / 2.0) * K_BOLTZ * Tc_for_guess / (1e-3 * E_CHARGE)
-        dCel_guess = 0.95
+        dCel_guess = 0.95 if fix_dCel is None else float(fix_dCel)
     else:
         Delta0_guess = (3.53 / 2.0) * K_BOLTZ * Tc_for_guess / (1e-3 * E_CHARGE)
         dCel_guess = None
-    eta_guess = 1.0
+    eta_fixed_val = float(fix_eta) if fix_eta is not None else None
+    eta_guess = 1.0 if eta_fixed_val is None else eta_fixed_val
     y0_guess = 0.0
     # piecewise initial guesses
     T_lo, T_hi = float(T.min()), float(T.max())
     mid = 0.5 * (T_lo + T_hi)
     Tm_guess = float(Tm_initial) if Tm_initial is not None else mid
-    k_guess = 0.0
+    k_fixed_val = float(fix_k) if fix_k is not None else None
+    k_guess = 0.0 if k_fixed_val is None else k_fixed_val
 
     free_names = ["Delta0_meV"]
     p0 = [Delta0_guess]
@@ -646,22 +654,24 @@ def fit_ic_vs_T(T, Ic, Rn_Ohm, model="ab", Tc_guess=None, fit_eta=False,
         lo.append(float(T.max()) * 1.001)
         hi.append(500.0)
 
-    # piecewise always fits eta (one of the five Eq. 7 parameters);
-    # otherwise only if --fit-eta
-    if piecewise or fit_eta:
+    # eta: free if --fit-eta or piecewise, unless --fix-eta VALUE is set
+    free_eta = (piecewise or fit_eta) and eta_fixed_val is None
+    if free_eta:
         free_names.append("eta")
         p0.append(eta_guess)
         lo.append(1e-3)
         hi.append(10.0)
 
     if model == "d-wave":
-        free_names.append("dCel")
-        p0.append(dCel_guess)
-        lo.append(0.01)
-        hi.append(5.0)
+        free_dCel = fix_dCel is None
+        if free_dCel:
+            free_names.append("dCel")
+            p0.append(dCel_guess)
+            lo.append(0.01)
+            hi.append(5.0)
 
         if piecewise:
-            # Eq. (7): free Tm and k  (Tc is fixed → Tc_fixed is not None)
+            # Eq. (7): free Tm and (optionally) k  (Tc fixed)
             span = float(np.max(np.abs(Ic))) if len(Ic) else 1.0
             Tspan = max(T_hi - T_lo, 1.0)
             k_bound = 2.0 * span / Tspan
@@ -672,10 +682,11 @@ def fit_ic_vs_T(T, Ic, Rn_Ohm, model="ab", Tc_guess=None, fit_eta=False,
             p0.append(Tm_guess)
             lo.append(tm_lo)
             hi.append(tm_hi)
-            free_names.append("k")
-            p0.append(k_guess)
-            lo.append(-k_bound)
-            hi.append(k_bound)
+            if k_fixed_val is None:
+                free_names.append("k")
+                p0.append(k_guess)
+                lo.append(-k_bound)
+                hi.append(k_bound)
             if fit_y0:
                 # vertical offset of the AB branch (and continuity at Tm)
                 free_names.append("y0")
@@ -690,19 +701,26 @@ def fit_ic_vs_T(T, Ic, Rn_Ohm, model="ab", Tc_guess=None, fit_eta=False,
             lo.append(0.0)          # y0 >= 0
             hi.append(span)
 
+    # Fixed values injected into model_fn when not free
+    eta_default = eta_fixed_val if eta_fixed_val is not None else 1.0
+    dCel_default = float(fix_dCel) if fix_dCel is not None else (
+        dCel_guess if model == "d-wave" else None
+    )
+    k_default = k_fixed_val if k_fixed_val is not None else 0.0
+
     def model_fn(T_arr, *params):
         kw = dict(zip(free_names, params))
         Delta0 = kw["Delta0_meV"]
         Tc = kw.get("Tc", Tc_fixed)
-        eta = kw.get("eta", 1.0)
+        eta = kw.get("eta", eta_default)
         if model == "d-wave":
-            dCel = kw["dCel"]
+            dCel = kw.get("dCel", dCel_default)
             y0 = kw.get("y0", 0.0)
             if piecewise:
                 return ic_ab_dwave_piecewise(
                     T_arr, Delta0, Tc, Rn_Ohm,
                     eta=eta, dCel=dCel,
-                    Tm=kw["Tm"], k=kw["k"], y0=y0)
+                    Tm=kw["Tm"], k=kw.get("k", k_default), y0=y0)
             else:
                 return ic_ab_dwave(T_arr, Delta0, Tc, Rn_Ohm,
                                   eta=eta, dCel=dCel, y0=y0)
@@ -721,18 +739,381 @@ def fit_ic_vs_T(T, Ic, Rn_Ohm, model="ab", Tc_guess=None, fit_eta=False,
     if "Tc" not in popt:
         popt["Tc"] = Tc_fixed
     if "eta" not in popt:
-        popt["eta"] = 1.0
+        popt["eta"] = eta_default
     if "dCel" not in popt:
-        popt["dCel"] = None
+        popt["dCel"] = dCel_default if model == "d-wave" else None
     if "y0" not in popt:
         popt["y0"] = 0.0
-    for key in ("Tm", "k"):
-        if key not in popt:
-            popt[key] = None
+    if "Tm" not in popt:
+        popt["Tm"] = None
+    if "k" not in popt:
+        popt["k"] = k_default if piecewise and model == "d-wave" else None
     popt["model"] = model
     popt["piecewise"] = bool(piecewise and model == "d-wave")
+    # Track which parameters were held fixed (for the log)
+    popt["fixed_params"] = {
+        k: v for k, v in (
+            ("eta", eta_fixed_val),
+            ("dCel", float(fix_dCel) if fix_dCel is not None else None),
+            ("k", k_fixed_val),
+            ("Tc", Tc_fixed),
+        ) if v is not None
+    }
+    # Gap at Tm (meV) for piecewise d-wave
+    if popt.get("piecewise") and popt.get("Tm") is not None:
+        Delta0_J = float(popt["Delta0_meV"]) * 1e-3 * E_CHARGE
+        dCel = float(popt["dCel"]) if popt.get("dCel") is not None else 0.95
+        Tc_v = float(popt["Tc"])
+        Delta_Tm = bcs_gap_dwave(
+            np.array([float(popt["Tm"])]), Delta0_J, Tc_v, dCel
+        )
+        popt["Delta_Tm_meV"] = float(Delta_Tm[0]) / (1e-3 * E_CHARGE)
+    else:
+        popt["Delta_Tm_meV"] = None
 
     return popt, pcov, free_names, r_squared
+
+
+# ----------------------------------------------------------------------
+# Fit diagnostics and residual bootstrap
+# ----------------------------------------------------------------------
+def residual_rms(T, Ic, popt, Rn_Ohm):
+    """RMS residual of the fitted model (mA)."""
+    pred = _predict_ic(T, popt, Rn_Ohm)
+    r = np.asarray(Ic, dtype=float) - pred
+    r = r[np.isfinite(r)]
+    if len(r) == 0:
+        return float("nan")
+    return float(np.sqrt(np.mean(r ** 2)))
+
+
+def _predict_ic(T, popt, Rn_Ohm):
+    """Evaluate the fitted model at temperatures T (mA)."""
+    T = np.asarray(T, dtype=float)
+    model = popt.get("model", "ab")
+    piecewise = popt.get("piecewise", False)
+    Delta0 = float(popt["Delta0_meV"])
+    Tc = float(popt["Tc"])
+    eta = float(popt.get("eta", 1.0))
+    if model == "ab":
+        return ic_ab_classic(T, Delta0, Tc, Rn_Ohm, eta=eta)
+    dCel = float(popt.get("dCel", 0.95))
+    y0 = float(popt.get("y0", 0.0))
+    if piecewise:
+        return ic_ab_dwave_piecewise(
+            T, Delta0, Tc, Rn_Ohm, eta=eta, dCel=dCel,
+            Tm=popt.get("Tm"), k=popt.get("k", 0.0), y0=y0)
+    return ic_ab_dwave(T, Delta0, Tc, Rn_Ohm, eta=eta, dCel=dCel, y0=y0)
+
+
+def fit_diagnostics(pcov, free_names):
+    """Return dict with Hessian errors, correlation matrix, condition number.
+
+    Large cond(C) and |rho| near 1 indicate an ill-conditioned fit; formal
+    1-sigma errors are then unreliable (common for piecewise Eq. 7).
+    """
+    out = {
+        "hessian_err": {},
+        "corr": None,
+        "cond": float("nan"),
+        "max_abs_corr": float("nan"),
+        "max_corr_pair": None,
+        "ill_conditioned": False,
+    }
+    if pcov is None or free_names is None or len(free_names) == 0:
+        return out
+    pcov = np.asarray(pcov, dtype=float)
+    n = len(free_names)
+    if pcov.shape != (n, n):
+        return out
+    diag = np.diag(pcov)
+    perr = np.sqrt(np.maximum(diag, 0.0))
+    out["hessian_err"] = dict(zip(free_names, perr))
+    # Correlation matrix
+    with np.errstate(divide="ignore", invalid="ignore"):
+        inv_s = np.where(perr > 0, 1.0 / perr, 0.0)
+        corr = pcov * np.outer(inv_s, inv_s)
+    np.fill_diagonal(corr, 1.0)
+    out["corr"] = corr
+    # Condition number of covariance (large ⇒ flat directions)
+    try:
+        # Use only finite, positive-definite part
+        eig = np.linalg.eigvalsh(pcov)
+        eig = eig[np.isfinite(eig) & (eig > 0)]
+        if len(eig) >= 2:
+            out["cond"] = float(eig.max() / eig.min())
+        elif len(eig) == 1:
+            out["cond"] = 1.0
+    except Exception:
+        out["cond"] = float("nan")
+    # Max off-diagonal |rho|
+    if n >= 2:
+        mask = ~np.eye(n, dtype=bool)
+        abs_c = np.abs(corr[mask])
+        if abs_c.size:
+            imax = int(np.nanargmax(abs_c))
+            # map flat index back to (i,j)
+            ii, jj = np.where(mask)
+            i, j = int(ii[imax]), int(jj[imax])
+            out["max_abs_corr"] = float(abs_c[imax])
+            out["max_corr_pair"] = (free_names[i], free_names[j],
+                                    float(corr[i, j]))
+    out["ill_conditioned"] = (
+        (np.isfinite(out["cond"]) and out["cond"] > 1e6)
+        or (np.isfinite(out["max_abs_corr"]) and out["max_abs_corr"] > 0.95)
+    )
+    return out
+
+
+def residual_bootstrap(T, Ic, Rn_Ohm, fit_kwargs, free_names, popt_ref,
+                       n_boot=1000, seed=0):
+    """Residual bootstrap of free parameters and derived quantities.
+
+    1. Compute residuals from the reference fit.
+    2. Resample residuals with replacement → synthetic Ic*.
+    3. Refit; collect free parameters and Delta(Tm), Ic(0).
+
+    Returns dict with keys:
+      samples : {name: ndarray of successful draws}
+      summary : {name: {median, p16, p84, mean, std, n_ok}}
+      n_boot, n_ok, n_fail
+    """
+    T = np.asarray(T, dtype=float)
+    Ic = np.asarray(Ic, dtype=float)
+    pred = _predict_ic(T, popt_ref, Rn_Ohm)
+    resid = Ic - pred
+    resid = resid[np.isfinite(resid)]
+    if len(resid) < 3:
+        return {"samples": {}, "summary": {}, "n_boot": n_boot,
+                "n_ok": 0, "n_fail": n_boot}
+
+    rng = np.random.default_rng(seed)
+    # Derived + free parameter names to track
+    track = list(free_names) + ["Delta_Tm_meV", "Ic0_mA"]
+    samples = {name: [] for name in track}
+    n_ok, n_fail = 0, 0
+
+    for _ in range(int(n_boot)):
+        r_star = rng.choice(resid, size=len(Ic), replace=True)
+        Ic_star = pred + r_star
+        try:
+            popt_b, _, fn_b, _ = fit_ic_vs_T(
+                T, Ic_star, Rn_Ohm, **fit_kwargs)
+            for name in free_names:
+                samples[name].append(float(popt_b[name]))
+            dTm = popt_b.get("Delta_Tm_meV")
+            samples["Delta_Tm_meV"].append(
+                float(dTm) if dTm is not None and np.isfinite(dTm) else np.nan)
+            samples["Ic0_mA"].append(float(ic0_from_model(popt_b, Rn_Ohm)))
+            n_ok += 1
+        except Exception:
+            n_fail += 1
+            continue
+
+    summary = {}
+    for name, vals in samples.items():
+        arr = np.asarray(vals, dtype=float)
+        arr = arr[np.isfinite(arr)]
+        if len(arr) == 0:
+            summary[name] = {
+                "median": np.nan, "p16": np.nan, "p84": np.nan,
+                "mean": np.nan, "std": np.nan, "n_ok": 0,
+            }
+            continue
+        summary[name] = {
+            "median": float(np.median(arr)),
+            "p16": float(np.percentile(arr, 16)),
+            "p84": float(np.percentile(arr, 84)),
+            "mean": float(np.mean(arr)),
+            "std": float(np.std(arr, ddof=1)) if len(arr) > 1 else 0.0,
+            "n_ok": int(len(arr)),
+        }
+        samples[name] = arr
+
+    return {
+        "samples": samples,
+        "summary": summary,
+        "n_boot": int(n_boot),
+        "n_ok": n_ok,
+        "n_fail": n_fail,
+    }
+
+
+def write_fit_log(path, *, model_label, Rn_mOhm, Rn_from_T, T, Ic,
+                  popt, free_names, r_squared, diag, bootstrap=None,
+                  segment_results=None, fixed_note=""):
+    """Write a structured fit-results log (UTF-8 text).
+
+    Sections
+    --------
+    1. Model & data
+    2. Fixed parameters
+    3. Free parameters (Hessian 1σ)
+    4. Derived quantities
+    5. Fit quality & conditioning
+    6. Correlation matrix
+    7. Bootstrap uncertainties (if run)
+    """
+    lines = []
+    def w(s=""):
+        lines.append(s)
+
+    w("=" * 72)
+    w("Ic(T) Ambegaokar–Baratoff fit log")
+    w("=" * 72)
+    w()
+    w("--- 1. Model & data ---")
+    w(f"model                 = {model_label}")
+    if Rn_from_T is not None:
+        w(f"R_n                   = {Rn_mOhm:.6g} mOhm  (from T = {Rn_from_T:.4g} K)")
+    else:
+        w(f"R_n                   = {Rn_mOhm:.6g} mOhm")
+    w(f"n_points              = {len(T)}")
+    if len(T):
+        w(f"T_range               = [{float(np.min(T)):.4g}, {float(np.max(T)):.4g}] K")
+        w(f"Ic_range              = [{float(np.min(Ic)):.4g}, {float(np.max(Ic)):.4g}] mA")
+    if fixed_note:
+        w(f"notes                 = {fixed_note}")
+    w()
+
+    # Fixed parameters
+    w("--- 2. Fixed parameters ---")
+    fixed = (popt or {}).get("fixed_params") or {}
+    if fixed:
+        for k, v in fixed.items():
+            if k == "dCel":
+                w(f"  {k:20s} = {v:.6g}  (DeltaC_el / gamma Tc)")
+            elif k == "k":
+                w(f"  {k:20s} = {v * 1e3:.6g} uA/K  ({v:.6g} mA/K)")
+            else:
+                w(f"  {k:20s} = {v:.6g}")
+    else:
+        w("  (none beyond model defaults)")
+    w()
+
+    # Free parameters
+    w("--- 3. Free parameters (Hessian 1σ from pcov) ---")
+    hess = (diag or {}).get("hessian_err") or {}
+    if popt is None:
+        w("  (no fit)")
+    else:
+        for name in free_names:
+            val = popt.get(name)
+            err = hess.get(name, np.nan)
+            unit = {
+                "Delta0_meV": "meV", "Tc": "K", "eta": "",
+                "dCel": "", "Tm": "K", "k": "mA/K", "y0": "mA",
+            }.get(name, "")
+            if name == "k" and val is not None:
+                # also show µA/K
+                err_s = (f"  +/- {err * 1e3:.6g} uA/K" if np.isfinite(err)
+                         else "")
+                w(f"  {name:20s} = {val * 1e3:.6g} uA/K{err_s}")
+            else:
+                err_s = (f"  +/- {err:.6g}" if np.isfinite(err) else "")
+                unit_s = f" {unit}" if unit else ""
+                w(f"  {name:20s} = {val:.6g}{err_s}{unit_s}")
+    w()
+
+    # Derived
+    w("--- 4. Derived quantities ---")
+    if popt is not None:
+        Delta0 = popt.get("Delta0_meV")
+        Tc = popt.get("Tc")
+        if Delta0 is not None and Tc is not None and Tc > 0:
+            kB_meV = K_BOLTZ / E_CHARGE * 1e3
+            ratio = 2.0 * float(Delta0) / (kB_meV * float(Tc))
+            w(f"  {'2 Delta0 / (kB Tc)':20s} = {ratio:.4f}")
+        if popt.get("Delta_Tm_meV") is not None:
+            w(f"  {'Delta(Tm)':20s} = {popt['Delta_Tm_meV']:.6g} meV")
+        Ic0 = ic0_from_model(popt, Rn_mOhm * 1e-3)
+        w(f"  {'Ic(T=0)':20s} = {Ic0:.6g} mA")
+        IcRn0 = Ic0 * Rn_mOhm * 1e-3
+        w(f"  {'Ic(0) Rn':20s} = {IcRn0:.6g} mV")
+    else:
+        w("  (no fit)")
+    w()
+
+    # Quality
+    w("--- 5. Fit quality & conditioning ---")
+    if r_squared is not None:
+        w(f"  R^2                   = {r_squared:.6f}")
+    rms = residual_rms(T, Ic, popt, Rn_mOhm * 1e-3) if popt is not None else np.nan
+    w(f"  residual_RMS          = {rms:.6g} mA")
+    if diag:
+        cond = diag.get("cond", np.nan)
+        w(f"  cond(pcov)            = {cond:.6g}")
+        mac = diag.get("max_abs_corr", np.nan)
+        pair = diag.get("max_corr_pair")
+        if pair is not None:
+            w(f"  max |rho|             = {mac:.4f}  "
+              f"({pair[0]}, {pair[1]}) = {pair[2]:+.4f}")
+        else:
+            w(f"  max |rho|             = {mac:.4f}")
+        if diag.get("ill_conditioned"):
+            w("  WARNING: fit is ill-conditioned (cond > 1e6 or |rho| > 0.95).")
+            w("           Hessian 1σ errors are NOT reliable confidence intervals.")
+            w("           Prefer bootstrap percentiles or a reduced free-parameter set.")
+    w()
+
+    # Correlation matrix
+    w("--- 6. Correlation matrix (free parameters) ---")
+    corr = (diag or {}).get("corr")
+    if corr is not None and free_names:
+        header = "  " + "".join(f"{n:>12s}" for n in free_names)
+        w(header)
+        for i, ni in enumerate(free_names):
+            row = f"  {ni:>10s}"
+            for j in range(len(free_names)):
+                row += f"  {corr[i, j]:+10.4f}"
+            w(row)
+    else:
+        w("  (not available)")
+    w()
+
+    # Bootstrap
+    w("--- 7. Bootstrap uncertainties ---")
+    if bootstrap is None:
+        w("  (not run; pass --bootstrap N)")
+    else:
+        w(f"  n_boot                = {bootstrap['n_boot']}")
+        w(f"  n_ok / n_fail         = {bootstrap['n_ok']} / {bootstrap['n_fail']}")
+        w("  (median  [p16, p84]  — 16–84% interval ≈ 1σ for Gaussian)")
+        for name, s in bootstrap["summary"].items():
+            if s["n_ok"] == 0:
+                continue
+            lo, hi = s["p16"], s["p84"]
+            med = s["median"]
+            if name == "k":
+                w(f"  {name:20s} = {med * 1e3:.6g}  "
+                  f"[{lo * 1e3:.6g}, {hi * 1e3:.6g}] uA/K")
+            else:
+                unit = {
+                    "Delta0_meV": "meV", "Tc": "K", "Tm": "K",
+                    "Delta_Tm_meV": "meV", "Ic0_mA": "mA", "y0": "mA",
+                }.get(name, "")
+                unit_s = f" {unit}" if unit else ""
+                w(f"  {name:20s} = {med:.6g}  [{lo:.6g}, {hi:.6g}]{unit_s}")
+    w()
+
+    # Multi-segment brief summary
+    if segment_results is not None:
+        w("--- 8. Piecewise-multiples segments ---")
+        for seg in segment_results:
+            p = seg["popt"]
+            i = p.get("segment", "?")
+            w(f"  fit {i}: T in [{seg['T_lo']:.4g}, {seg['T_hi']:.4g}] K  "
+              f"({seg['n_points']} pts)  R^2={seg['r_squared']:.5f}")
+            w(f"         Delta0={p['Delta0_meV']:.4f} meV  "
+              f"eta={p['eta']:.4f}  "
+              f"Tm={p.get('Tm', float('nan')):.4f} K")
+        w()
+
+    w("=" * 72)
+    text = "\n".join(lines) + "\n"
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    return path
 
 
 def fit_piecewise_multiples(T, Ic, Rn_Ohm, n_segments, Tc, splits=None,
@@ -869,11 +1250,14 @@ def fit_piecewise_multiples(T, Ic, Rn_Ohm, n_segments, Tc, splits=None,
                 da = bcs_gap_dwave(np.array([ta]), Delta0 * 1e-3 * E_CHARGE, Tc, dCel)
                 y0 = ia - float(_ab_core_mA(da, Tc, Rn_Ohm, eta)[0])
         Delta_Tm = bcs_gap_dwave(np.array([Tm]), Delta0 * 1e-3 * E_CHARGE, Tc, dCel)
+        # Gap at Tm in meV (bcs_gap_dwave returns Joules)
+        Delta_Tm_meV = float(Delta_Tm[0]) / (1e-3 * E_CHARGE)
         AB_Tm = float(_ab_core_mA(Delta_Tm, Tc, Rn_Ohm, eta)[0])
         a0 = AB_Tm + y0 - k * Tm
         return {"popt_arr": popt_arr, "pcov": pcov, "pred": pred, "sse": sse,
                 "r_squared": r2, "param_err": perr, "a0_mA": float(a0),
                 "y0": float(y0), "free_names": free_names_win,
+                "Delta_Tm_meV": Delta_Tm_meV,
                 "T": Ts.copy(), "Ic": Ics.copy(), "i0": i0, "i1": i1}
 
     if not fixed_splits:
@@ -958,6 +1342,7 @@ def fit_piecewise_multiples(T, Ic, Rn_Ohm, n_segments, Tc, splits=None,
         popt = {"Delta0_meV": Delta0, "eta": eta, "dCel": dCel,
                 "Tm": Tm, "k": k, "y0": y0, "a0_mA": fit["a0_mA"], "Tc": float(Tc),
                 "Tc_expected": Tc_expected,
+                "Delta_Tm_meV": float(fit.get("Delta_Tm_meV", np.nan)),
                 "model": "d-wave", "piecewise": True, "segment": i + 1,
                 "splits": boundaries, "y0_fitted": bool(fit_y0 and i == 0)}
         results.append({"popt": popt, "pcov": fit["pcov"],
@@ -997,7 +1382,7 @@ def make_plot(T, Ic, Ir, popt, Rn_Ohm, r_squared, free_names,
               segment_results=None):
     set_paper_style()
 
-    fig, ax = plt.subplots(figsize=(8.6 / 2.54, 6.5 / 2.54),
+    fig, ax = plt.subplots(figsize=(12.0 / 2.54, 9.0 / 2.54),
                            constrained_layout=True)
 
     # only non-negative currents are plotted (physical Ic, Ir >= 0)
@@ -1009,7 +1394,7 @@ def make_plot(T, Ic, Ir, popt, Rn_Ohm, r_squared, free_names,
         # (mA * mOhm = uV; * 1e-3 -> mV)
         Rn_mOhm = Rn_Ohm * 1e3
         y_data = Ic_pos * Rn_mOhm * 1e-3
-        y_label = r"$R_n I_c$ (mV)"
+        y_label = r"$I_c R_n$ (mV)"
         if Ir is not None and np.any(np.isfinite(Ir)):
             ir_pos = np.isfinite(Ir) & (Ir >= 0)
             y_Ir = np.where(ir_pos, Ir * Rn_mOhm * 1e-3, np.nan)
@@ -1037,11 +1422,11 @@ def make_plot(T, Ic, Ir, popt, Rn_Ohm, r_squared, free_names,
         ax.set_xlabel(r"$T$ (K)")
 
     ax.plot(x_data, y_data, "ko",
-            label=r"$I_c$" if not plot_icrn else r"$R_n I_c$")
+            label=r"$I_c$" if not plot_icrn else r"$I_c R_n$")
     if no_fit and y_Ir is not None:
         x_Ir = (T_Ir / Tc_norm) if (normalize and Tc_norm is not None) else T_Ir
         ax.plot(x_Ir, y_Ir, "ks", mfc="none",
-                label=r"$I_r$" if not plot_icrn else r"$R_n I_r$")
+                label=r"$I_r$" if not plot_icrn else r"$I_r R_n$")
 
     if not no_fit and (popt is not None or segment_results):
         colors = ["b", "r", "g", "m", "c", "y"]
@@ -1133,13 +1518,16 @@ def make_plot(T, Ic, Ir, popt, Rn_Ohm, r_squared, free_names,
                 label_lines.append(rf"$R^2$ = {r2:.4f}")
 
         if not segment_results:
-            ax.text(0.03, 0.05, "\n".join(label_lines),
+            # Fit-parameter block outside the axes so it does not cover data
+            ax.text(1.02, 0.05, "\n".join(label_lines),
                     transform=ax.transAxes, fontsize=7, va="bottom", ha="left")
     else:
         ax.set_ylabel(y_label)
 
-    ax.legend(loc="upper right")
-    fig.savefig(outpath)
+    # Legend outside the axes (upper left of the right margin)
+    ax.legend(loc="upper left", bbox_to_anchor=(1.02, 1.0),
+              borderaxespad=0.0, fontsize=7)
+    fig.savefig(outpath, bbox_inches="tight")
     plt.close(fig)
 
 
@@ -1245,11 +1633,35 @@ Argument summary
     parser.add_argument("--fit-eta", action="store_true",
                         help="Treat eta as a free fit parameter "
                              "(default: eta = 1 fixed)")
+    parser.add_argument("--fix-eta", type=float, default=None, metavar="VAL",
+                        help="Hold eta fixed at VAL (overrides --fit-eta and "
+                             "the default free-eta behaviour of --piecewise). "
+                             "Use e.g. --fix-eta 1 to stabilise piecewise fits.")
+    parser.add_argument("--fix-dCel", type=float, default=None, metavar="VAL",
+                        help="Hold DeltaC_el/(gamma Tc) fixed at VAL "
+                             "(d-wave only). Reduces Delta0–dCel degeneracy.")
+    parser.add_argument("--fix-k", type=float, default=None, metavar="VAL",
+                        help="Hold the low-T linear slope k fixed at VAL "
+                             "(mA/K) in piecewise fits. Use --fix-k 0 for a "
+                             "flat low-T branch.")
     parser.add_argument("--fit-y0", action="store_true",
                         help="Fit constant offset y0 >= 0 (mA).  Eq. (7a): "
                              "whole curve.  --piecewise: AB branch.  "
                              "--piecewise-multiples: only fit 1 (highest-T "
                              "segment); lower segments keep continuity y0.")
+    parser.add_argument("--bootstrap", type=int, default=0, metavar="N",
+                        help="Residual bootstrap with N resamples (e.g. 1000). "
+                             "Reports median and 16–84%% percentiles for free "
+                             "parameters, Delta(Tm), and Ic(0). Recommended "
+                             "when Hessian errors are inflated (piecewise).")
+    parser.add_argument("--bootstrap-seed", type=int, default=0, metavar="S",
+                        help="RNG seed for --bootstrap (default: 0).")
+    parser.add_argument("--log-file", default="Ic_T_fit_results.log",
+                        metavar="FILE",
+                        help="Structured fit-results log with diagnostics, "
+                             "correlation matrix, and bootstrap summary "
+                             "(default: Ic_T_fit_results.log).  "
+                             "Console output is still mirrored to Ic_T_fit.log.")
     parser.add_argument("--Tc", type=float, default=None,
                         help="Only analyse temperatures T <= Tc (K). "
                              "For --model ab: also holds Tc fixed in the fit. "
@@ -1340,6 +1752,20 @@ Argument summary
     r_squared = None
     err_map = {}
     segment_results = None
+    diag = None
+    bootstrap_result = None
+    fit_kwargs = dict(
+        model=args.model,
+        Tc_guess=args.Tc,
+        fit_eta=args.fit_eta,
+        fit_y0=args.fit_y0,
+        piecewise=args.piecewise,
+        Tm_initial=(args.Tm_initial[0]
+                    if args.Tm_initial is not None else None),
+        fix_eta=args.fix_eta,
+        fix_dCel=args.fix_dCel,
+        fix_k=args.fix_k,
+    )
 
     if not args.no_fit:
         if len(T) < 3:
@@ -1361,19 +1787,27 @@ Argument summary
             popt = segment_results[0]["popt"]
             free_names = segment_results[0]["free_names"]
             r_squared = segment_results[0]["r_squared"]
+            pcov = segment_results[0].get("pcov")
             err_map = {}
+            if pcov is not None:
+                perr = np.sqrt(np.maximum(np.diag(pcov), 0.0))
+                err_map = dict(zip(free_names, perr))
+                diag = fit_diagnostics(pcov, free_names)
         else:
             popt, pcov, free_names, r_squared = fit_ic_vs_T(
-                T, Ic, Rn_Ohm,
-                model=args.model,
-                Tc_guess=args.Tc,
-                fit_eta=args.fit_eta,
-                fit_y0=args.fit_y0,
-                piecewise=args.piecewise,
-                Tm_initial=args.Tm_initial[0] if args.Tm_initial is not None else None,
-            )
-            perr = np.sqrt(np.diag(pcov))
+                T, Ic, Rn_Ohm, **fit_kwargs)
+            perr = np.sqrt(np.maximum(np.diag(pcov), 0.0))
             err_map = dict(zip(free_names, perr))
+            diag = fit_diagnostics(pcov, free_names)
+
+            if args.bootstrap and args.bootstrap > 0:
+                print(f"Running residual bootstrap (N={args.bootstrap})...")
+                bootstrap_result = residual_bootstrap(
+                    T, Ic, Rn_Ohm, fit_kwargs, free_names, popt,
+                    n_boot=args.bootstrap, seed=args.bootstrap_seed,
+                )
+                print(f"  bootstrap: {bootstrap_result['n_ok']} ok / "
+                      f"{bootstrap_result['n_fail']} failed")
 
     # ------------------------------------------------------------------
     # 4. Plot
@@ -1441,6 +1875,8 @@ Argument summary
                 print(f"  Tm                        = {p['Tm']:.4f}"
                       + (f" +/- {em['Tm']:.4f}" if "Tm" in em else "")
                       + " K")
+            if p.get("Delta_Tm_meV") is not None and np.isfinite(p["Delta_Tm_meV"]):
+                print(f"  Delta(Tm)                 = {p['Delta_Tm_meV']:.4f} meV")
             if i > 1:
                 if p.get("Tc_expected") is None:
                     print("  Tc_expected               = no zero crossing on AB branch")
@@ -1475,19 +1911,32 @@ Argument summary
             print(f"Tc (fit)                    = {Tc_fit:.4f}"
                   + (f" +/- {err_map['Tc']:.4f}" if "Tc" in err_map else "")
                   + " K")
-        if args.fit_eta or args.piecewise:
+        if "eta" in free_names:
             print(f"eta (fit)                   = {eta:.4f}"
                   + (f" +/- {err_map['eta']:.4f}" if "eta" in err_map else ""))
         else:
             print(f"eta (fixed)                 = {eta:.4f}")
         if args.model == "d-wave" and popt.get("dCel") is not None:
             dCel = popt["dCel"]
-            print(f"DeltaC_el / (gamma Tc)      = {dCel:.4f}"
-                  + (f" +/- {err_map['dCel']:.4f}" if "dCel" in err_map
-                     else ""))
+            if "dCel" in free_names:
+                print(f"DeltaC_el / (gamma Tc)      = {dCel:.4f}"
+                      + (f" +/- {err_map['dCel']:.4f}" if "dCel" in err_map
+                         else ""))
+            else:
+                print(f"DeltaC_el / (gamma Tc) (fix)= {dCel:.4f}")
             kB_meV = K_BOLTZ / E_CHARGE * 1e3
             bcs_ratio = 2.0 * Delta0 / (kB_meV * Tc_fit)
             print(f"2 Delta0 / (kB Tc)          = {bcs_ratio:.3f}")
+        # Fixed-parameter summary
+        fixed = popt.get("fixed_params") or {}
+        if fixed:
+            parts = []
+            for k, v in fixed.items():
+                if k == "k":
+                    parts.append(f"k={v * 1e3:.4g} uA/K")
+                else:
+                    parts.append(f"{k}={v:.4g}")
+            print(f"Fixed                       = {', '.join(parts)}")
         if args.piecewise:
             Tm = popt.get("Tm")
             k = popt.get("k")
@@ -1496,6 +1945,8 @@ Argument summary
                       + (f" +/- {err_map['Tm']:.4f}" if "Tm" in err_map
                          else "")
                       + " K")
+            if popt.get("Delta_Tm_meV") is not None:
+                print(f"Delta(Tm)                   = {popt['Delta_Tm_meV']:.4f} meV")
             if k is not None:
                 k_uA = k * 1e3
                 k_err = (err_map['k'] * 1e3) if "k" in err_map else None
@@ -1509,8 +1960,72 @@ Argument summary
         Ic0 = ic0_from_model(popt, Rn_Ohm)
         print(f"Ic(T=0)                     = {Ic0:.4f} mA")
         print(f"R^2                         = {r_squared:.5f}")
+        rms = residual_rms(T, Ic, popt, Rn_Ohm)
+        print(f"residual RMS                = {rms:.4g} mA")
+
+        # Conditioning diagnostics
+        if diag is not None:
+            print(f"cond(pcov)                  = {diag['cond']:.4g}")
+            if diag.get("max_corr_pair") is not None:
+                a, b, rho = diag["max_corr_pair"]
+                print(f"max |rho|                   = {diag['max_abs_corr']:.4f} "
+                      f"({a}, {b})")
+            if diag.get("ill_conditioned"):
+                print(
+                    "\n  WARNING: ill-conditioned Hessian (cond > 1e6 or "
+                    "|rho| > 0.95). Formal +/- errors are unreliable. "
+                    "Prefer --bootstrap N, or reduce free parameters with "
+                    "--fix-eta / --fix-dCel / --fix-k."
+                )
+
+        # Bootstrap summary on stdout
+        if bootstrap_result is not None:
+            print("\n--- Residual bootstrap "
+                  f"(N={bootstrap_result['n_boot']}, "
+                  f"{bootstrap_result['n_ok']} ok) ---")
+            for name, s in bootstrap_result["summary"].items():
+                if s["n_ok"] == 0:
+                    continue
+                med, lo, hi = s["median"], s["p16"], s["p84"]
+                if name == "k":
+                    print(f"  {name:18s} = {med * 1e3:.4g}  "
+                          f"[{lo * 1e3:.4g}, {hi * 1e3:.4g}] uA/K")
+                else:
+                    unit = {
+                        "Delta0_meV": "meV", "Tc": "K", "Tm": "K",
+                        "Delta_Tm_meV": "meV", "Ic0_mA": "mA", "y0": "mA",
+                    }.get(name, "")
+                    print(f"  {name:18s} = {med:.4g}  "
+                          f"[{lo:.4g}, {hi:.4g}]"
+                          + (f" {unit}" if unit else ""))
 
     print(f"\nPlot saved to: {os.path.abspath(args.out)}")
+
+    # Structured results log (diagnostics, correlation, bootstrap)
+    if not args.no_fit and popt is not None:
+        model_label = args.model
+        if args.model == "d-wave":
+            if args.piecewise_multiples is not None:
+                model_label += f" piecewise-multiples N={args.piecewise_multiples}"
+            elif args.piecewise:
+                model_label += " piecewise Eq.(7)"
+            else:
+                model_label += " Eq.(7a)"
+        log_path = write_fit_log(
+            args.log_file,
+            model_label=model_label,
+            Rn_mOhm=Rn_mOhm,
+            Rn_from_T=Rn_from_T,
+            T=T,
+            Ic=Ic,
+            popt=popt,
+            free_names=free_names,
+            r_squared=r_squared,
+            diag=diag,
+            bootstrap=bootstrap_result,
+            segment_results=segment_results,
+        )
+        print(f"Structured fit log: {os.path.abspath(log_path)}")
 
 
 class _TeeOutput:

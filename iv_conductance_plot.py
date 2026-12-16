@@ -79,8 +79,12 @@ from matplotlib.colors import Normalize
 from matplotlib.figure import Figure
 
 
-def _cmap(name: str = "coolwarm"):
-    """Matplotlib ≥3.7 compatible colormap lookup."""
+def _cmap(name: str = "turbo"):
+    """Matplotlib ≥3.7 compatible colormap lookup.
+
+    Default ``turbo``: cold→warm without a white mid-tone that vanishes
+    on a light background (unlike coolwarm).
+    """
     try:
         return plt.colormaps[name]
     except (AttributeError, KeyError):
@@ -136,6 +140,7 @@ class IVData:
     path: str = ""
     dV: Optional[np.ndarray] = None      # LIA dV voltage (V); set when available
     dV_only: bool = False                # True → no usable dI; plot dV not G/dVdI
+    Rn_Ohm: Optional[float] = None       # high-bias normal-state resistance
     I_full: Optional[np.ndarray] = field(default=None, repr=False)
     V_full: Optional[np.ndarray] = field(default=None, repr=False)
     dVdI_full: Optional[np.ndarray] = field(default=None, repr=False)
@@ -304,6 +309,7 @@ def load_iv(
     channel_dV: str = "R2",
     theta_dI: str = "theta1",
     theta_dV: str = "theta2",
+    rn_criterion: float = 0.5,
 ) -> IVData:
     """Load one single-T (or first-segment) IV CSV."""
     if not os.path.isfile(csv_path):
@@ -346,6 +352,7 @@ def load_iv(
     if label is None:
         label = os.path.splitext(os.path.basename(csv_path))[0]
 
+    Rn = estimate_Rn(I_full[sl], V_full[sl], rn_criterion=rn_criterion)
     return IVData(
         I=I_full[sl], V=V_full[sl], dVdI=dVdI_full[sl], G=G_full[sl],
         T=T_full[sl] if T_full is not None else None,
@@ -353,6 +360,7 @@ def load_iv(
         R_sense=R_sense, label=label, path=csv_path,
         dV=np.asarray(R2[sl], dtype=float),
         dV_full=np.asarray(R2, dtype=float),
+        Rn_Ohm=Rn if np.isfinite(Rn) else None,
         I_full=I_full, V_full=V_full, dVdI_full=dVdI_full,
         G_full=G_full, branch_full=branch_full,
     )
@@ -521,6 +529,7 @@ def load_multi_t_iv(
                 block_dVdI = np.full_like(block_I, np.nan)
                 block_G = np.full_like(block_I, np.nan)
 
+        Rn_seg = estimate_Rn(block_I[sl], block_V[sl], rn_criterion=0.5)
         datasets.append(IVData(
             I=block_I[sl], V=block_V[sl],
             dVdI=block_dVdI[sl], G=block_G[sl],
@@ -529,6 +538,7 @@ def load_multi_t_iv(
             branch=branch_full[sl], is_bf=is_bf, n_points=n_points,
             R_sense=R_sense, label=label, path=csv_path,
             dV=block_dV[sl], dV_only=dV_only,
+            Rn_Ohm=Rn_seg if np.isfinite(Rn_seg) else None,
             I_full=block_I, V_full=block_V, dVdI_full=block_dVdI,
             G_full=block_G, dV_full=block_dV, branch_full=branch_full,
         ))
@@ -556,6 +566,7 @@ def load_multi_t_iv(
             if dI_lo - 1e-9 <= Tset <= dI_hi + 1e-9:
                 continue
             dI_m = np.interp(d.I, avg_I, avg_val, left=np.nan, right=np.nan)
+            dI_m = _extrapolate_edges(d.I, dI_m, n_edge=3)
             dV = d.dV if d.dV is not None else np.full_like(d.I, np.nan)
             with np.errstate(divide="ignore", invalid="ignore"):
                 dVdI_m = np.where(np.abs(dI_m) > 1e-30, dV / dI_m, np.nan)
@@ -643,8 +654,12 @@ def _si_prefix(scale: float) -> tuple[str, str]:
     return "", ""
 
 
-def _axis_label(quantity: str, scale: float) -> str:
+def _axis_label(quantity: str, scale: float, normalize: bool = False) -> str:
     """Pretty axis label with SI prefix inferred from *scale*."""
+    if normalize and quantity == "G":
+        return r"$G / G_n$"
+    if normalize and quantity == "dVdI":
+        return r"$(dV/dI) / R_n$"
     base = _BASE_UNIT[quantity]
     prefix, _ = _si_prefix(scale)
     if quantity == "dVdI":
@@ -659,25 +674,104 @@ def _axis_label(quantity: str, scale: float) -> str:
     return rf"${symbol}$ ({unit})"
 
 
-def _y_from_data(d: "IVData", quantity: str, use_full: bool = False) -> np.ndarray:
-    """Select the y-array for plotting; honour dV_only mode."""
+def estimate_Rn(I: np.ndarray, V: np.ndarray, rn_criterion: float = 0.5) -> float:
+    """Linear fit of V(I) in the high-bias window |I| > rn_criterion · max|I|.
+
+    Returns Rn in Ohm, or NaN if the window is too sparse.
+    """
+    I = np.asarray(I, dtype=float)
+    V = np.asarray(V, dtype=float)
+    m = np.isfinite(I) & np.isfinite(V)
+    if np.count_nonzero(m) < 5:
+        return float("nan")
+    I, V = I[m], V[m]
+    I_max = float(np.nanmax(np.abs(I)))
+    if not np.isfinite(I_max) or I_max < 1e-30:
+        return float("nan")
+    hb = np.abs(I) > float(rn_criterion) * I_max
+    if np.count_nonzero(hb) < 3:
+        return float("nan")
+    # Separate polarities and average slopes when both exist
+    slopes = []
+    for mask in (I > 0, I < 0):
+        sel = hb & mask
+        if np.count_nonzero(sel) >= 3:
+            slope, _ = np.polyfit(I[sel], V[sel], 1)
+            if np.isfinite(slope) and slope > 0:
+                slopes.append(float(slope))
+    if not slopes:
+        slope, _ = np.polyfit(I[hb], V[hb], 1)
+        return float(slope) if np.isfinite(slope) else float("nan")
+    return float(np.mean(slopes))
+
+
+def _extrapolate_edges(x: np.ndarray, y: np.ndarray, n_edge: int = 3) -> np.ndarray:
+    """Fill leading/trailing NaNs of *y* by linear extrapolation from the
+    nearest *n_edge* finite points (used when mapping average dI near sweep
+    edges where the common grid may leave a few points undefined).
+    """
+    y = np.asarray(y, dtype=float).copy()
+    x = np.asarray(x, dtype=float)
+    finite = np.isfinite(y) & np.isfinite(x)
+    if np.count_nonzero(finite) < 2:
+        return y
+    idx = np.where(finite)[0]
+    # leading
+    if idx[0] > 0:
+        i0, i1 = idx[0], idx[min(n_edge - 1, len(idx) - 1)]
+        if i1 > i0 and x[i1] != x[i0]:
+            slope = (y[i1] - y[i0]) / (x[i1] - x[i0])
+            for j in range(idx[0]):
+                y[j] = y[i0] + slope * (x[j] - x[i0])
+    # trailing
+    if idx[-1] < len(y) - 1:
+        i1 = idx[-1]
+        i0 = idx[max(0, len(idx) - n_edge)]
+        if i1 > i0 and x[i1] != x[i0]:
+            slope = (y[i1] - y[i0]) / (x[i1] - x[i0])
+            for j in range(idx[-1] + 1, len(y)):
+                y[j] = y[i1] + slope * (x[j] - x[i1])
+    return y
+
+
+def _y_from_data(d: "IVData", quantity: str, use_full: bool = False,
+                 normalize: bool = False) -> np.ndarray:
+    """Select the y-array for plotting; honour dV_only and optional Rn normalize.
+
+    When *normalize* is True and Rn is available:
+      G    → G / Gn   with Gn = 1/Rn
+      dVdI → dVdI / Rn
+    """
     qty = quantity
     if getattr(d, "dV_only", False) and qty in ("G", "dVdI"):
         qty = "dV"
     if use_full:
         if qty == "G":
-            return d.G_full
-        if qty == "dVdI":
-            return d.dVdI_full
-        if qty == "dV":
-            return d.dV_full if d.dV_full is not None else d.dV
-    if qty == "G":
-        return d.G
-    if qty == "dVdI":
-        return d.dVdI
-    if qty == "dV":
-        return d.dV if d.dV is not None else np.full_like(d.I, np.nan)
-    raise ValueError(f"Unknown quantity {quantity!r}")
+            y = d.G_full
+        elif qty == "dVdI":
+            y = d.dVdI_full
+        elif qty == "dV":
+            y = d.dV_full if d.dV_full is not None else d.dV
+        else:
+            raise ValueError(f"Unknown quantity {quantity!r}")
+    else:
+        if qty == "G":
+            y = d.G
+        elif qty == "dVdI":
+            y = d.dVdI
+        elif qty == "dV":
+            y = d.dV if d.dV is not None else np.full_like(d.I, np.nan)
+        else:
+            raise ValueError(f"Unknown quantity {quantity!r}")
+
+    if normalize and qty in ("G", "dVdI") and y is not None:
+        Rn = getattr(d, "Rn_Ohm", None)
+        if Rn is not None and np.isfinite(Rn) and Rn > 0:
+            if qty == "G":
+                y = np.asarray(y, dtype=float) * float(Rn)  # G/Gn = G*Rn
+            else:
+                y = np.asarray(y, dtype=float) / float(Rn)  # dVdI/Rn
+    return y
 
 
 def _effective_quantity(datasets, quantity: str) -> str:
@@ -721,6 +815,7 @@ def plot_G_vs_V(
     xlabel: Optional[str] = None,
     ylabel: Optional[str] = None,
     use_full: bool = False,
+    normalize: bool = False,
     color: Optional[Union[str, tuple]] = None,
     marker: str = ".",
     markersize: float = 6,
@@ -741,7 +836,7 @@ def plot_G_vs_V(
 
     if ax is None:
         set_paper_style()
-        fig, ax = plt.subplots(figsize=(5.5, 4.0))
+        fig, ax = plt.subplots(figsize=(12.0 / 2.54, 8.5 / 2.54))
     else:
         fig = ax.figure
 
@@ -750,27 +845,29 @@ def plot_G_vs_V(
     )
 
     plot_qty = _effective_quantity(datasets, quantity)
+    # Normalized quantities are dimensionless → ignore y_scale
+    y_eff = 1.0 if (normalize and plot_qty in ("G", "dVdI")) else y_scale
     for i, d in enumerate(datasets):
         c = color if color is not None else cycle[i % len(cycle)]
         if use_full and d.is_bf and d.V_full is not None:
             x_raw = d.V_full if x_quantity == "V" else d.I_full
-            y_raw = _y_from_data(d, plot_qty, use_full=True)
+            y_raw = _y_from_data(d, plot_qty, use_full=True, normalize=normalize)
             br = d.branch_full
             for bname, bcolor in (("forward", c), ("backward", "C3")):
                 m = br == bname
                 if not np.any(m):
                     continue
                 ax.plot(
-                    x_raw[m] * x_scale, y_raw[m] * y_scale,
+                    x_raw[m] * x_scale, y_raw[m] * y_eff,
                     marker=marker, markersize=markersize,
                     linestyle=linestyle, color=bcolor, alpha=alpha,
                     label=f"{d.label} ({bname})",
                 )
         else:
             x_raw = d.V if x_quantity == "V" else d.I
-            y_raw = _y_from_data(d, plot_qty, use_full=False)
+            y_raw = _y_from_data(d, plot_qty, use_full=False, normalize=normalize)
             ax.plot(
-                x_raw * x_scale, y_raw * y_scale,
+                x_raw * x_scale, y_raw * y_eff,
                 marker=marker, markersize=markersize,
                 linestyle=linestyle, color=c,
                 alpha=alpha, label=d.label,
@@ -779,7 +876,7 @@ def plot_G_vs_V(
     if xlabel is None:
         xlabel = _axis_label(x_quantity, x_scale)
     if ylabel is None:
-        ylabel = _axis_label(plot_qty, y_scale)
+        ylabel = _axis_label(plot_qty, y_eff, normalize=normalize and plot_qty in ("G", "dVdI"))
 
     ax.set_xlabel(xlabel)
     ax.set_ylabel(ylabel)
@@ -816,8 +913,8 @@ def _T_key(d: IVData) -> float:
 
 
 def _color_for_T(T: float, T_min: float, T_max: float):
-    """Colour of temperature *T* on the full-range coolwarm scale."""
-    cmap = _cmap("coolwarm")
+    """Colour of temperature *T* on the full-range turbo scale."""
+    cmap = _cmap("turbo")
     if not np.isfinite(T_min) or not np.isfinite(T_max) or T_max <= T_min:
         return cmap(0.0)
     return cmap((float(T) - T_min) / (T_max - T_min))
@@ -828,14 +925,15 @@ def _xy_from_dataset(
     quantity: str,
     x_quantity: str,
     use_full: bool,
+    normalize: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return (x_raw, y_raw) for one dataset in SI units."""
     if use_full and d.is_bf and d.V_full is not None:
         x_raw = d.V_full if x_quantity == "V" else d.I_full
-        y_raw = _y_from_data(d, quantity, use_full=True)
+        y_raw = _y_from_data(d, quantity, use_full=True, normalize=normalize)
     else:
         x_raw = d.V if x_quantity == "V" else d.I
-        y_raw = _y_from_data(d, quantity, use_full=False)
+        y_raw = _y_from_data(d, quantity, use_full=False, normalize=normalize)
     return np.asarray(x_raw, dtype=float), np.asarray(y_raw, dtype=float)
 
 
@@ -844,6 +942,7 @@ def _first_curve_y_minimum(
     quantity: str,
     x_quantity: str,
     use_full: bool,
+    normalize: bool = False,
 ) -> tuple[float, float, float]:
     """
     On the first temperature curve, find the finite point with smallest y.
@@ -852,7 +951,7 @@ def _first_curve_y_minimum(
     axis limit so the valley of the first trace stays inside the window.
     """
     d0 = datasets[0]
-    x0, y0 = _xy_from_dataset(d0, quantity, x_quantity, use_full)
+    x0, y0 = _xy_from_dataset(d0, quantity, x_quantity, use_full, normalize=normalize)
     finite = np.isfinite(x0) & np.isfinite(y0)
     if not np.any(finite):
         raise ValueError("Cannot find y-minimum on first curve: no finite points.")
@@ -872,6 +971,7 @@ def plot_waterfall(
     xlabel: Optional[str] = None,
     ylabel: Optional[str] = None,
     use_full: bool = False,
+    normalize: bool = False,
     T_norm_min: Optional[float] = None,
     T_norm_max: Optional[float] = None,
     marker: str = ".",
@@ -910,14 +1010,15 @@ def plot_waterfall(
 
     if ax is None:
         set_paper_style()
-        fig, ax = plt.subplots(figsize=(6.0, 7.0))
+        fig, ax = plt.subplots(figsize=(12.0 / 2.54, 10.0 / 2.54))
     else:
         fig = ax.figure
 
     plot_qty = _effective_quantity(datasets, quantity)
+    y_eff = 1.0 if (normalize and plot_qty in ("G", "dVdI")) else y_scale
 
     x_ref, y_min_first, T_first = _first_curve_y_minimum(
-        datasets, plot_qty, x_quantity, use_full,
+        datasets, plot_qty, x_quantity, use_full, normalize=normalize,
     )
     print(
         f"  [waterfall] first plotted T={T_first:g} K: "
@@ -925,8 +1026,9 @@ def plot_waterfall(
     )
 
     for k, d in enumerate(datasets):
-        x_raw, y_raw = _xy_from_dataset(d, plot_qty, x_quantity, use_full)
-        y_plot = (y_raw + k * offset) * y_scale
+        x_raw, y_raw = _xy_from_dataset(
+            d, plot_qty, x_quantity, use_full, normalize=normalize)
+        y_plot = (y_raw + k * offset) * y_eff
         ax.plot(
             x_raw * x_scale, y_plot,
             marker=marker, markersize=markersize,
@@ -939,9 +1041,12 @@ def plot_waterfall(
     if xlabel is None:
         xlabel = _axis_label(x_quantity, x_scale)
     if ylabel is None:
-        base = _axis_label(plot_qty, y_scale)
+        base = _axis_label(
+            plot_qty, y_eff,
+            normalize=normalize and plot_qty in ("G", "dVdI"),
+        )
         if offset:
-            off_scaled = offset * y_scale
+            off_scaled = offset * y_eff
             ylabel = base + f"  + offset ({off_scaled:g} / curve)"
         else:
             ylabel = base
@@ -954,7 +1059,7 @@ def plot_waterfall(
 
     if show_colorbar:
         norm = Normalize(vmin=t0, vmax=t1 if t1 > t0 else t0 + 1.0)
-        sm = plt.cm.ScalarMappable(cmap=_cmap("coolwarm"), norm=norm)
+        sm = plt.cm.ScalarMappable(cmap=_cmap("turbo"), norm=norm)
         sm.set_array([])
         cbar = fig.colorbar(sm, ax=ax, pad=0.02, fraction=0.04)
         cbar.set_label(r"$T$ (K)")
@@ -1242,12 +1347,22 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="Vertical axis quantity. Forced to dV when "
                         "--dI-T-range none (no usable dI).")
     p.add_argument(
+        "--normalize", action="store_true",
+        help="Plot G/Gn or (dV/dI)/Rn.  Rn from high-bias linear fit "
+             "(|I| > --rn-criterion · max|I|).  Dimensionless y-axis.",
+    )
+    p.add_argument(
+        "--rn-criterion", type=float, default=0.5, metavar="FRAC",
+        help="High-bias window for Rn: |I| > FRAC·max|I| (default: 0.5).",
+    )
+    p.add_argument(
         "--dI-T-range", nargs="+", default=None,
         metavar="T_LO T_HI | none",
         help=(
             "dI reliability policy for multi-T files. "
             "Two floats T_LO T_HI: measured dI trusted inside the window; "
-            "outside, MAD-cleaned average dI from the window is used. "
+            "outside, MAD-cleaned average dI from the window is used "
+            "(edge NaNs filled by linear extrapolation). "
             "Token 'none': no usable dI at any T — plot LIA dV only. "
             "Omitted: measured dI at every temperature."
         ),
@@ -1431,6 +1546,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 d, quantity=args.quantity, x_quantity="V",
                 x_scale=x_scale_V, y_scale=y_scale_V,
                 use_full=args.use_full, color=color,
+                normalize=getattr(args, "normalize", False),
                 plot_points_line=args.plot_points_line, show=False,
                 title=rf"{args.quantity}$(V)$ at {_T_key(d):g} K",
             )
@@ -1448,6 +1564,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 d, quantity=args.quantity, x_quantity="I",
                 x_scale=x_scale_I, y_scale=y_scale_I,
                 use_full=args.use_full, color=color,
+                normalize=getattr(args, "normalize", False),
                 plot_points_line=args.plot_points_line, show=False,
                 title=rf"{args.quantity}$(I)$ at {_T_key(d):g} K",
             )
@@ -1499,6 +1616,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             offset=args.offset,
             x_scale=x_scale_V, y_scale=y_scale_V,
             use_full=args.use_full,
+            normalize=getattr(args, "normalize", False),
             T_norm_min=T_full_min, T_norm_max=T_full_max,
             plot_points_line=args.plot_points_line,
             show=False,
@@ -1532,6 +1650,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         fig_i, ax_i, y_min_I = plot_waterfall(
             datasets,
             quantity=args.quantity, x_quantity="I",
+            normalize=getattr(args, "normalize", False),
             offset=args.offset,
             x_scale=x_scale_I, y_scale=y_scale_I,
             use_full=args.use_full,
@@ -1596,12 +1715,14 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             n_points=npts_list[i],
             is_bf=bf_list[i],
             label=lab,
+            rn_criterion=getattr(args, "rn_criterion", 0.5),
         )
         datasets.append(d)
+        rn_msg = (f", Rn={d.Rn_Ohm:.4g} Ohm" if d.Rn_Ohm is not None else "")
         print(
             f"Loaded {path}: n={d.n_points}, is_bf={d.is_bf}, "
             f"R_sense={d.R_sense:g} Ohm, "
-            f"V range [{d.V.min():.4g}, {d.V.max():.4g}] V"
+            f"V range [{d.V.min():.4g}, {d.V.max():.4g}] V{rn_msg}"
         )
 
     fig, ax = plot_G_vs_V(
@@ -1611,6 +1732,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         x_scale=x_scale_V,
         y_scale=y_scale_V,
         use_full=args.use_full,
+        normalize=getattr(args, "normalize", False),
         plot_points_line=args.plot_points_line,
         show=False,
     )

@@ -1,0 +1,226 @@
+================================================================================
+Ic_T_fit.py — usage reference
+================================================================================
+Entry point:
+
+    python3 Ic_T_fit.py [options]
+
+Goal
+----
+Collect Ic(T) from per-temperature analysis logs under a singles/ tree
+(or from a previously saved CSV), fix Rn from the logs, and fit the
+temperature-dependent critical current with Ambegaokar–Baratoff (AB)
+models (Talantsev, Physica C 623, 1354549, 2024).
+
+Supported models
+----------------
+  ab       Classic AB (s-wave weak-coupling).
+           Free by default: Delta0, [Tc], [eta if --fit-eta].
+
+  d-wave   Paper d-wave form (zeta = 1):
+
+           * Smooth Eq. (7a) — free: Delta0, Tc, dCel, [eta], [y0].
+           * Piecewise Eq. (7) (--piecewise) — low-T linear + AB above Tm.
+             Requires --Tc (held fixed).  Free by default:
+               Delta0, eta, dCel, Tm, k  (and y0 if --fit-y0).
+             Use --fix-eta / --fix-dCel / --fix-k to reduce degeneracy.
+           * Multi-segment (--piecewise-multiples N) — N independent
+             piecewise fits in consecutive T windows (needs --Tc).
+
+Ic selection from analysis.log
+------------------------------
+Each log writes an "Ic definition for this run" block set by
+plot_csv_data.py (--ic-dvdi-range):
+
+    Ic_definition: jump_dvdi  →  use Ic+_f_mA  (dV/dI jump)
+    Ic_definition: rho_eff    →  use Ic_eff+_f_mA  (rho criterion)
+
+This script reads that flag per temperature and selects Ic (and Ir)
+automatically.  No CLI switch is required.  Legacy logs without the
+flag default to rho_eff when available.
+
+CSV workflow
+------------
+After collecting data from logs the script always writes a CSV
+(default: Ic_T_data.csv) with columns
+
+    T_K, Ic_mA, Ir_mA, Ic_eff_mA, Ir_eff_mA,
+    Ic_active_mA, Ir_active_mA, Ic_definition,
+    Rn_mean_mOhm, rn_criterion, source
+
+Edit by hand if needed; reload with --from-csv PATH (skips the folder
+scan).
+
+Typical invocations
+-------------------
+    # Classic AB, free eta, plot IcRn
+    python3 Ic_T_fit.py --dir singles --model ab --fit-eta --icrn --Tc 7.5
+
+    # Smooth d-wave Eq. (7a)
+    python3 Ic_T_fit.py --dir singles --model d-wave --fit-eta --Tc 7.5
+
+    # Piecewise Eq. (7), all five parameters free
+    python3 Ic_T_fit.py --dir singles --model d-wave --piecewise --Tc 7.5 \
+        --Tm-initial 3.0 --out Ic_T_piecewise.pdf
+
+    # Stabilised piecewise + bootstrap (recommended for publication)
+    python3 Ic_T_fit.py --dir singles --model d-wave --piecewise --Tc 7.5 \
+        --fix-eta 1 --fix-dCel 0.95 --bootstrap 1000 \
+        --out Ic_T_piecewise.pdf
+
+    # Flat low-T branch (k fixed to 0) + bootstrap
+    python3 Ic_T_fit.py --dir singles --model d-wave --piecewise --Tc 7.5 \
+        --fix-eta 1 --fix-dCel 0.95 --fix-k 0 --bootstrap 1000
+
+    # Multi-segment piecewise with fixed split temperatures
+    python3 Ic_T_fit.py --dir singles --model d-wave --piecewise-multiples 2 \
+        --Tc 7.5 --Ts-splits 4.0
+
+    # From a hand-edited CSV
+    python3 Ic_T_fit.py --from-csv Ic_T_data.csv --model d-wave --piecewise \
+        --Tc 7.5 --bootstrap 500
+
+Arguments
+---------
+Data source
+  --dir DIR              Path to the main folder (containing singles/) or to
+                         the singles/ folder itself.  Globs every
+                         <T>K/analysis.log underneath (default: .).
+  --from-csv FILE        Load T, Ic, Ir, Rn from this CSV instead of logs.
+  --save-csv FILE        Write the collected table (default: Ic_T_data.csv).
+
+Model
+  --model {ab,d-wave}    AB gap model (default: ab).
+  --piecewise            Single-kink piecewise Eq. (7) (d-wave only;
+                         requires --Tc, held fixed).  Free by default:
+                         Delta0, eta, dCel, Tm, k.
+  --piecewise-multiples N
+                         N contiguous piecewise segments (N >= 2;
+                         requires --Tc).  Do not combine with --piecewise.
+  --Tm-initial T [T ...] Initial guess(es) for internal Tm (K).
+                         With --piecewise: one value.
+                         With --piecewise-multiples N: N values in fit
+                         order (highest-T segment first).
+  --Ts-splits / --Tm-splits T [T ...]
+                         Fixed segment boundaries for
+                         --piecewise-multiples (N−1 values).  If omitted,
+                         boundaries are optimised from the data.
+  --fit-eta              Fit the transparency factor eta.
+                         Without this flag eta = 1 (fixed), except under
+                         --piecewise where eta is free by default.
+  --fit-y0               Fit a constant offset y0 >= 0 (mA):
+                           Eq. (7a)  — whole curve;
+                           --piecewise — AB branch;
+                           --piecewise-multiples — only fit 1 (highest-T
+                           segment); lower segments keep continuity y0.
+  --Tc K                 Only keep data with T <= Tc (K).
+                           ab: also holds Tc fixed in the fit.
+                           d-wave --piecewise / --piecewise-multiples:
+                             required and held fixed.
+                           d-wave Eq. (7a): data cut + initial guess
+                             (Tc remains free).
+                           Required by --normalize.
+
+Stabilising free parameters (piecewise / correlated fits)
+  --fix-eta VAL          Hold eta fixed at VAL.  Overrides --fit-eta and
+                         the default free-eta behaviour of --piecewise.
+                         Example: --fix-eta 1.
+  --fix-dCel VAL         Hold DeltaC_el / (gamma Tc) fixed at VAL
+                         (d-wave only).  Reduces Delta0–dCel degeneracy.
+                         Example: --fix-dCel 0.95.
+  --fix-k VAL            Hold the low-T linear slope k fixed at VAL
+                         (mA/K) in piecewise fits.
+                         Example: --fix-k 0 for a flat low-T branch.
+
+Uncertainty
+  --bootstrap N          Residual bootstrap with N resamples (e.g. 1000).
+                         Refits synthetic Ic* = Ic_fit + resampled residuals.
+                         Reports median and 16–84% percentiles for free
+                         parameters, Delta(Tm), and Ic(0).
+                         Applies to the single-fit path (--piecewise or
+                         smooth models), not to --piecewise-multiples.
+  --bootstrap-seed S     RNG seed for --bootstrap (default: 0).
+
+Plot / output
+  --normalize            Axes: T/Tc and Ic(T)/Ic(0).  Requires --Tc.
+  --icrn                 Plot Rn*Ic (mV) instead of Ic (mA).
+  --no-fit               Collect / plot data only; no curve_fit.
+                         Default figure name: IcIr_T.pdf.
+  --out PATH             Output PDF (default: Ic_T_fit.pdf).
+  --log-file PATH        Structured results log
+                         (default: Ic_T_fit_results.log).
+                         Console output is also mirrored to Ic_T_fit.log
+                         (overwrite on every run).
+
+Output files
+------------
+  Ic_T_fit.pdf           (or --out)  publication figure
+  Ic_T_data.csv          (or --save-csv)  collected T, Ic, Ir, Rn table
+  Ic_T_fit.log           console mirror (stdout tee)
+  Ic_T_fit_results.log   structured fit report (or --log-file)
+
+Structured log layout (Ic_T_fit_results.log)
+--------------------------------------------
+  1. Model & data
+       model label, Rn, n_points, T range, Ic range
+
+  2. Fixed parameters
+       eta / dCel / k / Tc when held fixed via --fix-* or --Tc
+
+  3. Free parameters (Hessian 1σ from pcov)
+       Delta0, eta, dCel, Tm, k, y0, … with formal +/- from the
+       covariance matrix (unreliable when the fit is ill-conditioned)
+
+  4. Derived quantities
+       2 Delta0 / (kB Tc)
+       Delta(Tm)          gap at the kink (meV; piecewise only)
+       Ic(T=0)            model value at T = 0 (mA)
+       Ic(0) Rn           (mV)
+
+  5. Fit quality & conditioning
+       R^2
+       residual_RMS       (mA)
+       cond(pcov)         condition number of the covariance matrix
+       max |rho|          strongest off-diagonal correlation and pair
+       WARNING if cond > 1e6 or |rho| > 0.95
+
+  6. Correlation matrix
+       full rho_ij among free parameters
+
+  7. Bootstrap uncertainties  (only if --bootstrap N)
+       n_boot, n_ok / n_fail
+       for each tracked quantity:
+         median  [p16, p84]   (16–84% interval ≈ 1σ if Gaussian)
+
+  8. Piecewise-multiples segments  (only if --piecewise-multiples)
+       per-segment T window, n_points, R^2, Delta0, eta, Tm
+
+Stdout also prints a compact version of the fit summary, residual RMS,
+cond(pcov), max |rho|, and bootstrap percentiles when requested.
+
+Piecewise formal errors — why they can be large
+-----------------------------------------------
+The 1σ errors from pcov for piecewise Eq. (7) are often very large even
+when R^2 ≈ 1.  This is expected: the Heaviside split couples
+(Delta0, eta, dCel) on the AB branch with (Tm, k) on the linear branch;
+the parameters are strongly correlated and the numerical Jacobian is
+ill-conditioned near the kink.  Formal +/- values are then not reliable
+confidence intervals.
+
+Recommended practice for publication
+------------------------------------
+  1. Inspect cond(pcov) and the correlation matrix in the structured log.
+  2. If ill-conditioned, reduce the free set, e.g.
+
+         --fix-eta 1 --fix-dCel 0.95 [--fix-k 0]
+
+  3. Quote residual-bootstrap [p16, p84] intervals (--bootstrap 1000)
+     for Delta0, Tm, Delta(Tm), and Ic(0) rather than Hessian 1σ.
+  4. Prefer well-constrained combinations (Delta(Tm), Ic(0), Ic Rn)
+     over every individual free parameter.
+
+Figure style
+------------
+Default figure size ≈ 12 × 9 cm.  Fit-parameter legend is placed
+outside the axes (upper left, bbox_to_anchor) so it does not crowd
+the data.  Labels use IcRn (not RnIc).
