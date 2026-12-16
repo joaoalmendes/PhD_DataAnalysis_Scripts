@@ -1209,9 +1209,9 @@ def _draw_rn_shading(axes, ic_params, plot_type="iv"):
     x_lo = abs(float(I_lo)) * 1e3  # A → mA
     for ax in axes:
         ylim = ax.get_ylim()
-        ax.axvspan(-1e6, -x_lo, color="0.85", alpha=0.35, zorder=0,
+        ax.axvspan(-1e3*ic_params.get("I_max_A"), -x_lo, color="0.85", alpha=0.35, zorder=0,
                    label=r"$R_n$ window" if ax is axes[0] else None)
-        ax.axvspan(+x_lo, +1e6, color="0.85", alpha=0.35, zorder=0)
+        ax.axvspan(+x_lo, +1e3*ic_params.get("I_max_A"), color="0.85", alpha=0.35, zorder=0)
         ax.set_ylim(ylim)
 
 
