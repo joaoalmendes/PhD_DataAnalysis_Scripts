@@ -101,7 +101,7 @@ def set_paper_style() -> None:
         "font.family": "serif",
         "font.serif": ["Times New Roman", "DejaVu Serif", "STIXGeneral"],
         "mathtext.fontset": "stix",
-        "font.size": 10,
+        "font.size": 11,
         "axes.labelsize": 11,
         "axes.linewidth": 0.9,
         "xtick.labelsize": 9,
@@ -113,7 +113,7 @@ def set_paper_style() -> None:
         "lines.linewidth": 1.0,
         "lines.markersize": 4,
         "legend.frameon": False,
-        "legend.fontsize": 8,
+        "legend.fontsize": 9,
         "savefig.bbox": "tight",
         "savefig.dpi": 300,
     })

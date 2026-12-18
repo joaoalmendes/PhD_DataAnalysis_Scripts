@@ -118,19 +118,19 @@ def set_paper_style():
         "font.family": "serif",
         "font.serif": ["Times New Roman"],
         "mathtext.fontset": "stix",
-        "font.size": 9,
-        "axes.labelsize": 9,
+        "font.size": 11,
+        "axes.labelsize": 11,
         "axes.linewidth": 0.8,
-        "xtick.labelsize": 8,
-        "ytick.labelsize": 8,
+        "xtick.labelsize": 9,
+        "ytick.labelsize": 9,
         "xtick.direction": "in",
         "ytick.direction": "in",
         "xtick.top": True,
         "ytick.right": True,
         "lines.linewidth": 1.2,
-        "lines.markersize": 3,
+        "lines.markersize": 4,
         "legend.frameon": False,
-        "legend.fontsize": 7,
+        "legend.fontsize": 9,
         "savefig.bbox": "tight",
     })
 
@@ -283,7 +283,7 @@ def collect_data(base_dir):
     print(f"  matched pattern: {used_pattern}  ({len(log_files)} file(s))")
 
     records = []
-    n_jump = n_eff = 0
+    n_jump = n_eff = n_manual = 0
     for lf in log_files:
         rec = parse_log(lf)
         # T and Ic are mandatory; Rn is taken from the first usable log later
@@ -293,6 +293,8 @@ def collect_data(base_dir):
             continue
         if rec.get("Ic_definition") == "jump_dvdi":
             n_jump += 1
+        elif rec.get("Ic_definition") == "manual":
+            n_manual += 1
         else:
             n_eff += 1
         records.append(rec)
@@ -300,7 +302,8 @@ def collect_data(base_dir):
     if not records:
         raise RuntimeError("No usable analysis.log files were parsed.")
 
-    print(f"  Ic_definition:  jump_dvdi = {n_jump}  |  rho_eff = {n_eff}")
+    print(f"  Ic_definition:  jump_dvdi = {n_jump}  |  rho_eff = {n_eff}"
+          + (f"  |  manual = {n_manual}" if n_manual else ""))
     records.sort(key=lambda r: r["T_K"])
     return records
 
@@ -405,8 +408,10 @@ def load_csv(path):
             Ic = _opt_float("Ic_active_mA")
             if Ic is None and ic_def == "jump_dvdi":
                 Ic = Ic_raw if Ic_raw is not None else Ic_eff
-            if Ic is None and ic_def == "rho_eff":
-                Ic = Ic_eff if Ic_eff is not None else Ic_raw
+            if Ic is None and ic_def in ("rho_eff", "manual", None):
+                # manual / unknown: prefer active already tried; else rho then jump
+                if Ic is None:
+                    Ic = Ic_eff if Ic_eff is not None else Ic_raw
             if Ic is None:
                 Ic = Ic_eff if Ic_eff is not None else Ic_raw
             if Ic is None:
@@ -416,13 +421,20 @@ def load_csv(path):
             Ir = _opt_float("Ir_active_mA")
             if Ir is None and ic_def == "jump_dvdi":
                 Ir = Ir_raw if Ir_raw is not None else Ir_eff
-            if Ir is None and ic_def == "rho_eff":
-                Ir = Ir_eff if Ir_eff is not None else Ir_raw
+            if Ir is None and ic_def in ("rho_eff", "manual", None):
+                if Ir is None:
+                    Ir = Ir_eff if Ir_eff is not None else Ir_raw
             if Ir is None:
                 Ir = Ir_eff if Ir_eff is not None else Ir_raw
 
-            if ic_def not in ("jump_dvdi", "rho_eff"):
+            # Preserve hand-edited label "manual"; only invent a default when
+            # the cell is empty or an unknown token.
+            if ic_def is None or ic_def == "":
                 ic_def = "rho_eff" if Ic_eff is not None else "jump_dvdi"
+            elif ic_def not in ("jump_dvdi", "rho_eff", "manual"):
+                # Unrecognised token → keep the string so the user can audit
+                # it, but still treat values as active overrides.
+                pass
 
             records.append({
                 "T_K": T,
@@ -1707,8 +1719,10 @@ Argument summary
         print(f"Loading data from CSV: {args.from_csv}")
         records = load_csv(args.from_csv)
         n_jump = sum(1 for r in records if r.get("Ic_definition") == "jump_dvdi")
-        n_eff = len(records) - n_jump
-        print(f"  Ic_definition:  jump_dvdi = {n_jump}  |  rho_eff = {n_eff}")
+        n_manual = sum(1 for r in records if r.get("Ic_definition") == "manual")
+        n_eff = len(records) - n_jump - n_manual
+        print(f"  Ic_definition:  jump_dvdi = {n_jump}  |  rho_eff = {n_eff}"
+              + (f"  |  manual = {n_manual}" if n_manual else ""))
     else:
         print(f"Scanning '{os.path.abspath(os.path.expanduser(args.dir))}' "
               f"for analysis.log files (Ic from per-log Ic_definition)...")

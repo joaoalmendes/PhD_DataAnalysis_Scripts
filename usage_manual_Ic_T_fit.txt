@@ -34,6 +34,7 @@ plot_csv_data.py (--ic-dvdi-range):
 
     Ic_definition: jump_dvdi  →  use Ic+_f_mA  (dV/dI jump)
     Ic_definition: rho_eff    →  use Ic_eff+_f_mA  (rho criterion)
+    Ic_definition: manual     →  hand-edited active Ic/Ir (preserved)
 
 This script reads that flag per temperature and selects Ic (and Ir)
 automatically.  No CLI switch is required.  Legacy logs without the
@@ -50,6 +51,16 @@ After collecting data from logs the script always writes a CSV
 
 Edit by hand if needed; reload with --from-csv PATH (skips the folder
 scan).
+
+Manual overrides
+----------------
+When you correct Ic_active_mA / Ir_active_mA by hand, set the
+Ic_definition cell of that row to ``manual``.  A later --from-csv run
+**preserves** the ``manual`` label (it is no longer overwritten with
+rho_eff).  Counts printed on load include ``manual = N`` when such
+rows are present.  The same CSV can be passed to plot_csv_data.py via
+--Ic-points-file for re-plotting maps with corrected markers
+(cyan = manual).
 
 Typical invocations
 -------------------

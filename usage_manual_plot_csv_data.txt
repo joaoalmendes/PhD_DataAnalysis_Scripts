@@ -227,8 +227,21 @@ Analysis / plots
   --map-J                2D map vs J (kA/cm²) instead of I (needs --area;
                          also enables the map, same as --map-I).
   --map-IcRn             Also write a map with x = I·Rn (mV).
-  --map-I-points         Overlay Ic markers on the 2D map(s) (runs analysis).
+  --map-I-IcPoints       Overlay Ic/Ir markers on the 2D map(s).  Backward
+                         maps use Ir and are labelled Ir.  Runs analysis
+                         unless --Ic-points-file is given.  (Alias:
+                         --map-I-points.)
+  --Ic-points-file CSV   Ic_T_data.csv-style file of (T, Ic, Ir,
+                         Ic_definition) for map markers.  Methods
+                         jump_dvdi / rho_eff / manual get different
+                         colours.  Requires --map-I-IcPoints.
   --plot-VI-Ts T [T ...] Discrete-T V(I) overlays coloured by T (turbo).
+                         Output: <sample>_VI_Ts.pdf.  With --IV-BF
+                         backward sweeps are dashed.  With --split-sweeps
+                         writes separate _F / _B PDFs.
+  --zoom IMIN IMAX       Current window (mA) for --plot-VI-Ts.
+  --plot-temp-T T        Interactive V(I)+dV/dI for the closest multi-T
+                         setpoint (visual Ic/Ir check).
   --figsize W H          Figure size in cm (default: 12.0 8.5).
   -o, --output PATH      Output name for single-file mode.
 
